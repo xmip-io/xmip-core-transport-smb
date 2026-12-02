@@ -14,7 +14,10 @@
 //! at a time as the runtime asks and removed only when its receive cycle
 //! accepted it ([`connection`]); a refused file is left where it lies and
 //! not received again while it is unchanged. A Send Location creates and
-//! writes. Either may instead
+//! writes each Message's file on the share, named as the file family names
+//! one (`transport::file_name`; ADR-0024, amendment 2026-12-02): the name
+//! it was received under, else its `name` pattern or the identifier.
+//! Either may instead
 //! accept clients directly through [`Session`], one client's worth of
 //! server over one share in memory.
 //!
@@ -31,8 +34,8 @@
 //! changing.
 //!
 //! The origin URI carries what the server knew: `smb://server/share/name`.
-//! A send target is `smb://host:445/share/name`, or a name alone on the
-//! configured server and share.
+//! A Send Location names the empty target, its server and share; a test or
+//! a tool names `smb://host:445/share/name`, or a name alone there.
 //!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
@@ -74,7 +77,7 @@ use transport::listening::{Accepting, Listening};
 #[cfg(feature = "default")]
 use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, socket, taken::Taken};
+use transport::{ArrivalIdentity, file_name::Naming, socket, taken::Taken};
 #[cfg(feature = "default")]
 use transport::{
     Arrived, Configured, Directions, NoNativeClaim, Pool, Refused, ResourceClaim, Transport,
@@ -91,6 +94,8 @@ const LOOPBACK_FILE: &str = "probe.bin";
 pub struct SmbTransport {
     server: String,
     share: String,
+    /// How a send names the file it writes: its Location's `name` pattern.
+    naming: Naming,
     identity: Identity,
     /// The secret its Location names, whose password the logon presents.
     secret: Option<transport::Secured>,
@@ -118,6 +123,7 @@ impl SmbTransport {
         Self {
             server: server.into(),
             share: share.into(),
+            naming: Naming::default(),
             identity: Identity {
                 domain: "WORKGROUP".to_string(),
                 user: "xmip".to_string(),
@@ -196,19 +202,20 @@ impl SmbTransport {
 
     /// Where a target names the server, share and file itself —
     /// `smb://host:445/share/name` — or is a name alone on this
-    /// transport's share.
+    /// transport's share; the empty target, a Send Location's, names the
+    /// share alone.
     fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, &'a str, &'a str)> {
         match Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path())) {
             Some((server, path)) => {
-                let (share, name) = path
-                    .split_once('/')
-                    .filter(|(share, name)| !share.is_empty() && !name.is_empty())
-                    .ok_or_else(|| {
-                        protocol_error(format!("{target:?} is not smb://host/share/name"))
-                    })?;
+                let (share, name) = path.split_once('/').unwrap_or((path, ""));
+                if share.is_empty() {
+                    return Err(protocol_error(format!(
+                        "{target:?} is not smb://host/share/name"
+                    )));
+                }
                 Ok((server, share, name))
             }
-            None if target.contains('/') || target.is_empty() => Err(protocol_error(format!(
+            None if target.contains('/') => Err(protocol_error(format!(
                 "{target:?} is not a name on {}",
                 self.share
             ))),
@@ -270,15 +277,19 @@ impl Transport for SmbTransport {
     }
 
     /// Create, write and close the file on the session kept for the server
-    /// and share, set up on the first send to them.
+    /// and share, set up on the first send to them, named as the Message
+    /// says ([`Naming::placed`]); the name a test or a tool gave, where it
+    /// sent bytes it holds.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
-        let (server, share, name) = self.resolve(target)?;
+        let (server, share, path) = self.resolve(target)?;
+        let place = format!("{server}/{share}");
+        let name = self.naming.placed(&outgoing, path, "", &place)?;
         self.sessions.exchange(
-            &format!("{server}/{share}"),
+            &place,
             || self.connect_to(server, share).map(Connection::new),
             |connection| {
                 connection.with(|client| {
-                    let id = client.create(name)?;
+                    let id = client.create(&name)?;
                     client.write_all(id, &outgoing)?;
                     client.close(id)
                 })
@@ -300,9 +311,16 @@ impl Configured for SmbTransport {
         Some(&mut self.timeout)
     }
 
+    /// The empty target: the share the Location's settings name, on the
+    /// server its address names (ADR-0024, amendment 2026-12-02).
+    fn own_target(_address: &str) -> &str {
+        transport::destination::OWN
+    }
+
     /// The password is the secret the Location names, never a setting.
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let mut transport = Self::new(address, settings.text("share"));
+        transport.naming = Naming::read(settings);
         let mut identity = transport.identity.clone();
         if let Some(domain) = settings.optional_text("domain") {
             identity.domain = domain.to_string();
@@ -417,6 +435,62 @@ mod tests {
         assert_eq!(pair.name(), "smb");
         assert_eq!(pair.directions(), Directions::BOTH);
         assert!(pair.claims().is_some(), "files are artifacts");
+    }
+
+    /// Two Messages sent to one Location land as two files on its share,
+    /// each under the name it was received under, and one carrying none
+    /// under the Location's pattern, as the file family names a file; held
+    /// bytes sent to the Location's own target name nothing, and are
+    /// refused before a session is set up.
+    #[test]
+    fn each_message_is_written_under_its_own_name_on_the_share() {
+        use transport::file_name::received_as;
+        use xcore::settings::Given;
+        let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        let given = [
+            text("share", session::SHARE),
+            text("name", "order-{message}.edi"),
+        ];
+        let location = format!("smb://{address}");
+        let near = SmbTransport::open(&location, Applies::Send, &given)
+            .expect("built")
+            .timing_out_after(secs(2));
+        let refused = near
+            .send(SmbTransport::own_target(&location), b"held")
+            .expect_err("names nothing");
+        assert!(refused.message.contains("names no file"), "{refused}");
+        let message = "0199f0a1-7c2e";
+        let sender = std::thread::spawn(move || {
+            for name in [Some("1.edi"), Some("2.edi"), None] {
+                let context = received_as(name);
+                let body = name.unwrap_or("patterned").as_bytes();
+                let outgoing = transport::Outgoing::held(body).carrying(&context);
+                near.send_from(
+                    SmbTransport::own_target(&location),
+                    outgoing.of_message(message),
+                )?;
+            }
+            Ok::<_, transport::TransportError>(())
+        });
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let stored: Vec<Taken> = (0..3)
+            .map(|_| session.next_store().expect("stored").expect("one"))
+            .collect();
+        sender.join().expect("thread").expect("sent");
+        let patterned = format!("order-{message}.edi");
+        let expected = [
+            ("1.edi", "1.edi"),
+            ("2.edi", "2.edi"),
+            (patterned.as_str(), "patterned"),
+        ];
+        for (taken, (name, bytes)) in stored.iter().zip(expected) {
+            let written = format!("/{}/{name}", session::SHARE);
+            assert!(taken.origin_uri.ends_with(&written), "{}", taken.origin_uri);
+            assert_eq!(taken.bytes, bytes.as_bytes());
+        }
+        assert_eq!(session.files().len(), 3, "none written over another");
     }
 
     #[test]
@@ -682,7 +756,15 @@ mod tests {
     fn the_wrong_share_a_missing_file_and_a_bad_target_are_refused() {
         let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(2));
         assert!(far_end.resolve("a/b").is_err(), "not a name");
-        assert!(far_end.resolve("smb://h/only").is_err(), "no file");
+        assert!(far_end.resolve("smb://h").is_err(), "no share");
+        assert_eq!(
+            far_end.resolve("smb://h/only").expect("a share alone"),
+            ("h", "only", "")
+        );
+        assert_eq!(
+            far_end.resolve("").expect("the Location's own"),
+            ("127.0.0.1:0", session::SHARE, "")
+        );
         assert_eq!(
             far_end.resolve("smb://h:445/data/1.edi").expect("full"),
             ("h:445", "data", "1.edi")

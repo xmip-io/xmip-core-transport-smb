@@ -4,7 +4,8 @@
 use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
 
 /// Every setting a Location takes beyond its address, the server,
-/// `host:445`: where a Location connects.
+/// `host:445`: where a Location connects. A Send Location's `name` is the
+/// capability's pattern (`transport::file_name::PATTERN`).
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[
@@ -46,6 +47,7 @@ pub const SETTINGS: &Settings = &Settings {
                       each is removed once its receive cycle accepted it when left out.",
             applies: Applies::Receive,
         },
+        transport::file_name::PATTERN,
         transport::configured::timeout(
             Applies::Both,
             None,

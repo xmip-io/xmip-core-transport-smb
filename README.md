@@ -37,9 +37,24 @@ A file is consumed only after the runtime's whole receive cycle. A receive lists
 
 A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
+## What a send writes
+
+A Send Location's address is the server, and every send names the empty target (`Configured::own_target`, `transport::destination::OWN`): the share its `share` setting names. Each Message is written there as one file, named as the file family names a file, written once in the transport capability (`transport::file_name::Naming::placed`; ADR-0024, amendment 2026-12-02): the name the Message was received under, `file.name` in its context; where it carries none, the Send Location's `name` pattern, `{message}` in it the Message's identifier; or the identifier alone. A name naming a path rather than a file of the share (`..`, `sub/order.edi`, `C:x`) is refused in words, permanently, and nothing is written; any other a share refuses, the server refuses in its own status. A file already of the name is written over (`FILE_OVERWRITE_IF`): two Messages received under one name leave the last one's file. A test or a tool that sends bytes it holds names the file itself, a name alone or `smb://host:445/share/name`. Until 2026-12-02 a Send Location wrote every Message to a file named after the server's address, each over the one before (open problem 172).
+
+```toml
+[[applications.send_ports]]
+name = "Billing"
+address = "smb://files.example:445"
+secret = "billing-share"
+[applications.send_ports.settings]
+share = "billing"                # billing\order-1001.edi, for order-1001.edi dropped in
+user = "xmip"
+name = "order-{message}.edi"     # billing\order-<identifier>.edi, for one received otherwise
+```
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `share`, `domain`, `user`, `workstation`, `leave_files` and `timeout`, and `SCHEMES`, `smb`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — NTLM among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an SMB Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `share`, `domain`, `user`, `workstation`, `leave_files`, the capability's `name` (`transport::file_name::PATTERN`) and `timeout`, and `SCHEMES`, `smb`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — NTLM among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an SMB Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
 
 ## Verification
 
