@@ -21,7 +21,8 @@ pub const SETTINGS: &Settings = &Settings {
             name: "domain",
             kind: Kind::Text,
             presence: Presence::Optional,
-            meaning: "The domain the session setup presents; `WORKGROUP` when left out.",
+            meaning: "The domain of the user the session setup presents, and of a \
+                      Party's user whose identity names none; `WORKGROUP` when left out.",
             applies: Applies::Both,
         },
         Setting {
@@ -29,15 +30,8 @@ pub const SETTINGS: &Settings = &Settings {
             kind: Kind::Text,
             presence: Presence::Optional,
             meaning: "The user the session setup presents, its password the Location's \
-                      secret; `xmip` when left out. A Party's password or ntlm identity \
-                      names its own.",
-            applies: Applies::Both,
-        },
-        Setting {
-            name: "workstation",
-            kind: Kind::Text,
-            presence: Presence::Optional,
-            meaning: "The workstation the session setup presents; `XMIP` when left out.",
+                      secret, presented by ntlm; `xmip` when left out. A Party's password \
+                      identity names its own.",
             applies: Applies::Both,
         },
         Setting {

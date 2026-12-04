@@ -19,7 +19,10 @@ transport = { workspace = true }
 # transport::Configured (ADR-0064, amendment 2026-09-26), and the one clock
 # (xcore::Clock) a write's time is read from.
 xcore = { workspace = true }
-# The NTLM message layout the session setup carries (MS-NLMP).
+# The NTLM message layout (MS-NLMP): a guest's session setup, and the logon
+# the far end reads and checks (`logon::admits`). A Location's identity is
+# presented by ntlm's presenter, handed in by the build (ADR-0068), never
+# this crate's.
 ntlm = { workspace = true, optional = true }
 # The estate's encoding primitives: UTF-16, which SMB2 writes names in, and
 # the FILETIME its times count (codec::filetime).
@@ -46,6 +49,10 @@ test = false
 # The loopback payloads the tests drive, from the capability's test
 # support and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The presenting traits the logon tests' stand-in for ntlm's presenter
+# implements (`src/fixture.rs`): the capability's, never a mechanism's
+# module, which a technology's tests do not link (ADR-0068).
+authenticate = { workspace = true }
 
 [lints]
 workspace = true

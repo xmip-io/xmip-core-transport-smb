@@ -3,29 +3,38 @@
 SMB transport: one file on a share is one Stream — SMB2 over TCP, one tree, against a server or the in-process one this crate carries. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 The session setup carries the three NTLM messages as MS-NLMP lays them out,
-written and read through `xmip-core-library-ntlm`, the one layout the
-identity gates read too; until 2026-09-24 this crate carried a counted-field
-simplification of its own. Names on the wire are UTF-16 through
+read through `xmip-core-library-ntlm`, the one layout the identity gates and
+the `ntlm` presenter use too; until 2026-09-24 this crate carried a
+counted-field simplification of its own. Names on the wire are UTF-16 through
 `xmip-core-library-codec`.
 
-A Location that names a secret logs on with its password (`logon`): the
-AUTHENTICATE carries the `NTLMv2` response to the server's challenge,
-computed through `ntlm::response` — the one computation the `ntlm` gate
-verifies with too — over a blob made at the node's Clock, the secret read
-as each session is set up, never per file on a kept one (ADR-0019,
-amendment 2026-11-25). Before the Location's own secret it presents the
-identity ADR-0019 clause 3 (amendment 2026-12-03) hands it
-(`Configured::FRAMES`: `Token`, `Login`; amendment 2026-12-04): a Party's password, logging
-on as the user its identity's value names, and in the domain where the
-value names one, `PARTNER\orders`, rather than the `user` and `domain`
-settings. A Location that names none logs on with the names alone, as a
-guest. Until 2026-11-25 every logon was a guest's, and a
-Location naming a secret was refused as the node started. Messages are
-still not signed, so a server that requires signing — Windows 11 24H2 and
-Windows Server 2025 by default — refuses the session. The in-process
-server, given a login (`SmbTransport::admitting`), admits only an
-AUTHENTICATE for that user whose proof its password makes, answering any
-other `STATUS_LOGON_FAILURE`; given none, it admits any logon as a guest.
+A Location that names a secret logs on with the identity ADR-0019 clause 3
+hands it, presented by the `ntlm` module's presenter (ADR-0019 and
+ADR-0068, amendments 2026-12-04; the owner, 2026-12-04: *Each
+authentication should be in its module aka repo*): the session setup
+carries the presenter's NEGOTIATE and, answering the server's CHALLENGE,
+its AUTHENTICATE, and this crate holds neither the response nor the hash.
+The identity is a Party's `password` identity, which the `ntlm` presenter
+presents as a MySQL login plugin does, where the Location's Party has one:
+its value the user, in the domain it names, `PARTNER\orders`, or else in
+the Location's `domain` setting. Otherwise it is the Location's own
+password, presented as `domain\user` from its `domain` and `user` settings
+(`Configured::FRAMES`, `Token`, and `Configured::OWN`, `Token` `NTLM`). An
+identity in no security token is refused in words as the session is set up.
+The secret is read as each session is set up, never per file on a kept one
+(ADR-0019, amendment 2026-11-25). A Location that names none logs on with
+the names alone, as a guest, the one NTLM this crate still writes itself,
+through `xmip-core-library-ntlm`. Until 2026-11-25 every logon was a
+guest's, and a Location naming a secret was refused as the node started;
+until 2026-12-04 this crate computed the `NTLMv2` response itself and
+named the `workstation` setting in its AUTHENTICATE; the presenter makes it
+at the node's Clock as this crate did. Messages are still not
+signed, so a server that requires signing — Windows 11 24H2 and Windows
+Server 2025 by default — refuses the session. The in-process server, given
+a login (`SmbTransport::admitting`), admits only an AUTHENTICATE for that
+user whose proof its password makes, through `ntlm::response`, answering
+any other `STATUS_LOGON_FAILURE`; given none, it admits any logon as a
+guest.
 
 The in-process server draws each session id from the operating system's
 random source (`codec::random`), never zero or all ones; until 2026-09-28 it
@@ -59,7 +68,7 @@ name = "order-{message}.edi"     # billing\order-<identifier>.edi, for one recei
 
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `share`, `domain`, `user`, `workstation`, `leave_files`, the capability's `name` (`transport::file_name::PATTERN`) and `timeout`, and `SCHEMES`, `smb`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — NTLM among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an SMB Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `share`, `domain`, `user`, `leave_files`, the capability's `name` (`transport::file_name::PATTERN`) and `timeout`, and `SCHEMES`, `smb`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — NTLM among them — are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an SMB Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
 
 ## Verification
 

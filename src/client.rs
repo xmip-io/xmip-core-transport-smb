@@ -2,10 +2,13 @@
 //! dialect, set up a session with the `NTLMSSP` tokens, connect the tree,
 //! then create, write, read, close and list one file on the share.
 //!
-//! The three `NTLMSSP` messages are `xmip-core-library-ntlm`'s, laid out as
-//! MS-NLMP lays them out, and the AUTHENTICATE is the [`Logon`]'s: the
-//! `NTLMv2` response its password makes, or the names alone for a guest.
-//! Messages are not signed, so a server that requires signing refuses.
+//! The session setup carries the tokens of the [`Logon`] it is given: an
+//! identity's, which its mechanism's presenter says — ntlm's NEGOTIATE, then
+//! its AUTHENTICATE answering the server's CHALLENGE (ADR-0019 clause 3,
+//! amendment 2026-12-04) — or a guest's, the names alone, laid out by
+//! `xmip-core-library-ntlm`. This crate frames the tokens and computes
+//! nothing of a logon. Messages are not signed, so a server that requires
+//! signing refuses.
 
 use std::io::BufReader;
 use std::net::TcpStream;
@@ -13,13 +16,12 @@ use std::time::Duration;
 
 use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::socket;
+use transport::{Exchange, Step, socket};
 
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
-use ntlm::{Challenge, Negotiate};
+use ntlm::{Authenticate, Challenge, Negotiate};
 
 use crate::directory::{self, Listed};
-use crate::logon::Logon;
 use crate::message::{self, FileId};
 use crate::wire::{self, Message};
 
@@ -27,15 +29,22 @@ use crate::wire::{self, Message};
 /// message ceiling.
 pub const CHUNK: usize = 1024 * 1024;
 
-/// What the client asks the server to agree to: names in UTF-16, NTLM.
-const FLAGS: u32 = NEGOTIATE_UNICODE | NEGOTIATE_NTLM;
+/// What a guest asks the server to agree to: names in UTF-16, NTLM.
+const GUEST: u32 = NEGOTIATE_UNICODE | NEGOTIATE_NTLM;
 
-/// Who the client logs on as: the names its AUTHENTICATE carries.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Identity {
-    pub domain: String,
-    pub user: String,
-    pub workstation: String,
+/// Who a session setup logs on as.
+pub enum Logon {
+    /// An identity, presented by its mechanism's presenter: the token it
+    /// says first, then the one answering the server's.
+    Presented(Box<dyn Exchange>),
+    /// The names alone, with no response: a guest's, which a server that
+    /// admits guests takes.
+    Guest {
+        /// The domain the AUTHENTICATE names.
+        domain: String,
+        /// The user it names.
+        user: String,
+    },
 }
 
 /// One session on one tree, kept between files while the server keeps it
@@ -58,7 +67,7 @@ impl Client {
     pub fn connect(
         server: &str,
         share: &str,
-        logon: &Logon,
+        logon: Logon,
         timeout: Option<Duration>,
     ) -> Result<Self> {
         let stream = socket::connect_tcp(server, timeout)?;
@@ -82,19 +91,50 @@ impl Client {
         Ok(())
     }
 
-    fn session_setup(&mut self, logon: &Logon) -> Result<()> {
-        let setup = message::session_setup(false, &Negotiate::new(FLAGS).to_bytes());
+    /// The two legs of the session setup, carrying `logon`'s tokens.
+    fn session_setup(&mut self, logon: Logon) -> Result<()> {
+        match logon {
+            Logon::Presented(mut presentation) => {
+                let negotiate = token(presentation.step(&[])?)?;
+                let challenge = self.offered(&negotiate)?;
+                let authenticate = token(presentation.step(&challenge)?)?;
+                self.logged_on(&authenticate)
+            }
+            Logon::Guest { domain, user } => {
+                let challenge = self.offered(&Negotiate::new(GUEST).to_bytes())?;
+                let offered =
+                    Challenge::parse(&challenge).map_err(|error| protocol_error(error.message))?;
+                let names = Authenticate {
+                    domain,
+                    user,
+                    flags: GUEST & offered.flags,
+                    ..Authenticate::default()
+                };
+                self.logged_on(&names.to_bytes())
+            }
+        }
+    }
+
+    /// The first leg: `negotiate` goes, and the server's CHALLENGE comes
+    /// back as it came, with the session it opened.
+    fn offered(&mut self, negotiate: &[u8]) -> Result<Vec<u8>> {
+        let setup = message::session_setup(false, negotiate);
         let request = Message::request(wire::SESSION_SETUP, self.take_id(), setup);
         let challenge = self.exchange(&request)?;
         if challenge.status != wire::STATUS_MORE_PROCESSING {
             return Err(status_error("the session setup", challenge.status));
         }
         self.session_id = challenge.session_id;
-        let offered = Challenge::parse(message::session_token(&challenge.body)?)
-            .map_err(|error| protocol_error(error.message))?;
-        let authenticate = logon.authenticate(&offered, FLAGS & offered.flags);
-        let auth = message::session_setup(false, &authenticate.to_bytes());
-        let answer = self.call(wire::SESSION_SETUP, auth)?;
+        Ok(message::session_token(&challenge.body)?.to_vec())
+    }
+
+    /// The second leg: `authenticate` goes, and the server says whether the
+    /// logon holds.
+    fn logged_on(&mut self, authenticate: &[u8]) -> Result<()> {
+        let answer = self.call(
+            wire::SESSION_SETUP,
+            message::session_setup(false, authenticate),
+        )?;
         if answer.status != wire::STATUS_SUCCESS {
             return Err(status_error("the logon", answer.status));
         }
@@ -262,8 +302,17 @@ impl Pooled for Client {
     }
 }
 
-/// The chunks a write is split into, one empty chunk where the whole is
-/// empty so a zero-length file is still written.
+/// The security token a presentation's `step` says; a presentation that
+/// ended before the session setup did is refused.
+fn token(step: Step) -> Result<Vec<u8>> {
+    match step {
+        Step::Send(said) => Ok(said.bytes().to_vec()),
+        Step::Done => Err(TransportError::permanent(
+            "the logon's presentation ended before the session setup did",
+        )),
+    }
+}
+
 /// The failure a status names; retryable where it is the server briefly
 /// busy or a share not yet up.
 #[must_use]
