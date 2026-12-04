@@ -29,7 +29,8 @@ pub const SETTINGS: &Settings = &Settings {
             kind: Kind::Text,
             presence: Presence::Optional,
             meaning: "The user the session setup presents, its password the Location's \
-                      secret; `xmip` when left out.",
+                      secret; `xmip` when left out. A Party's password or ntlm identity \
+                      names its own.",
             applies: Applies::Both,
         },
         Setting {

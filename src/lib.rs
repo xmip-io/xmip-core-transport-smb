@@ -23,9 +23,10 @@
 //!
 //! A Location that names a secret logs on with its password, the `NTLMv2`
 //! response computed from it as the estate computes it once
-//! (`ntlm::response`) and read as each session is set up ([`logon`]); one
-//! that names none logs on as a guest. Message signing is left off, so a
-//! server that requires it refuses, and this transport says so.
+//! (`ntlm::response`) and read as each session is set up ([`logon`]), a
+//! Party's for the user its identity names; one that names none logs on
+//! as a guest. Message signing is left off, so a server that requires it
+//! refuses, and this transport says so.
 //!
 //! SMB has artifacts and its byte-range and share-mode locks, but a whole
 //! file taken and removed needs none of them, so [`Transport::claims`]
@@ -97,8 +98,8 @@ pub struct SmbTransport {
     /// How a send names the file it writes: its Location's `name` pattern.
     naming: Naming,
     identity: Identity,
-    /// The secret its Location names, whose password the logon presents.
-    secret: Option<transport::Secured>,
+    /// The identity it is handed, whose password the logon presents.
+    presenting: Option<transport::Presenting>,
     /// The one login a far end admits, where it is given one.
     admitted: Option<transport::Login>,
     /// The node's Clock, which the response's blob is made at.
@@ -129,7 +130,7 @@ impl SmbTransport {
                 user: "xmip".to_string(),
                 workstation: "XMIP".to_string(),
             },
-            secret: None,
+            presenting: None,
             admitted: None,
             clock: Arc::new(xcore::SystemClock),
             delete_after_retrieve: true,
@@ -174,11 +175,11 @@ impl SmbTransport {
         self.connect_to(&self.server, &self.share)
     }
 
-    /// Connect to `share` on `server`, the Location's secret read now where
-    /// it names one: each new session reads it, a kept one never again.
+    /// Connect to `share` on `server`, the identity it is handed read now:
+    /// each new session reads it, a kept one never again.
     fn connect_to(&self, server: &str, share: &str) -> Result<Client> {
         let now = u64::try_from(self.clock.unix_seconds()).unwrap_or_default();
-        let logon = logon::Logon::presented(self.identity.clone(), self.secret.as_ref(), now)?;
+        let logon = logon::Logon::presented(self.identity.clone(), self.presenting.as_ref(), now)?;
         let path = Self::share_path(server, share);
         Client::connect(server, &path, &logon, self.timeout)
     }
@@ -338,9 +339,15 @@ impl Configured for SmbTransport {
         Ok(transport)
     }
 
-    /// The password the Location's secret holds, read at each session setup.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        self.secret = Some(secret);
+    /// A password, its `NTLMv2` response the logon's: a Party's for the user
+    /// and domain its value names — an `ntlm` identity in the session
+    /// setup's security token, a `password` one in a login — the
+    /// Location's own for its settings'.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Token, transport::Frame::Login];
+
+    /// The password the identity it is handed holds, read at each session setup.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 
@@ -716,7 +723,7 @@ mod tests {
         ];
         let near = SmbTransport::open(&format!("smb://{address}"), Applies::Send, &given)
             .expect("built")
-            .secured_by(kept.secured("partner-x.smb"))
+            .presenting(kept.presenting("partner-x.smb"))
             .expect("kept");
         let unset = near.send("1.edi", b"x").expect_err("not set");
         assert!(unset.retryable, "asked again at the next session setup");
@@ -750,6 +757,35 @@ mod tests {
             .expect("a guest refused");
         assert!(refused.message.contains("the logon failed"), "{refused}");
         sender.join().expect("thread").expect("refused");
+
+        // A Party's `ntlm` identity logs on as the user and in the domain
+        // its value names, never the settings', and is never said (ADR-0019,
+        // clause 3, amendment 2026-12-03).
+        let theirs = Kept::drawn();
+        kept.set("party-x.smb", Password, &theirs);
+        let ntlm = (
+            transport::Frame::Token,
+            "PARTNER\\party-x-user",
+            "party-x.smb",
+        );
+        let party = kept.party("party-x", &[ntlm]);
+        assert!(!format!("{party:?}").contains(&theirs), "{party:?}");
+        let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE)
+            .admitting(transport::Login::new("party-x-user", &theirs))
+            .timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let near = SmbTransport::open(&format!("smb://{address}"), Applies::Send, &given)
+            .expect("built")
+            .presenting(party)
+            .expect("kept");
+        let sender = std::thread::spawn(move || near.send("1.edi", b"theirs"));
+        let mut session = far_end.accept_one(&listener).expect("the Party admitted");
+        let stored = session.next_store().expect("stored").expect("one");
+        assert_eq!(stored.bytes, b"theirs");
+        sender
+            .join()
+            .expect("thread")
+            .expect("sent as the Party's user");
     }
 
     #[test]

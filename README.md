@@ -13,8 +13,13 @@ AUTHENTICATE carries the `NTLMv2` response to the server's challenge,
 computed through `ntlm::response` — the one computation the `ntlm` gate
 verifies with too — over a blob made at the node's Clock, the secret read
 as each session is set up, never per file on a kept one (ADR-0019,
-amendment 2026-11-25). A Location that names none logs on with the names
-alone, as a guest. Until 2026-11-25 every logon was a guest's, and a
+amendment 2026-11-25). Before the Location's own secret it presents the
+identity ADR-0019 clause 3 (amendment 2026-12-03) hands it
+(`Configured::FRAMES`: `Token`, `Login`; amendment 2026-12-04): a Party's password, logging
+on as the user its identity's value names, and in the domain where the
+value names one, `PARTNER\orders`, rather than the `user` and `domain`
+settings. A Location that names none logs on with the names alone, as a
+guest. Until 2026-11-25 every logon was a guest's, and a
 Location naming a secret was refused as the node started. Messages are
 still not signed, so a server that requires signing — Windows 11 24H2 and
 Windows Server 2025 by default — refuses the session. The in-process

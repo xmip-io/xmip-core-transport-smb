@@ -6,9 +6,11 @@
 //! computes it once (`ntlm::response`), over a blob made at the moment the
 //! node's Clock reads and a client challenge drawn fresh. The secret is read
 //! as the session is set up, never per file on a kept one (ADR-0019,
-//! amendment 2026-11-25). A Location that names none logs on with the names
-//! alone, which a server that admits guests takes as a guest. Until
-//! 2026-11-25 every logon was a guest's.
+//! amendment 2026-11-25). A Party's `password` or `ntlm` identity (ADR-0019,
+//! clause 3, amendment 2026-12-03) logs on as the user its value names, and
+//! in the domain where it names one, `PARTNER\orders`. A Location that
+//! names none logs on with the names alone, which a server that admits
+//! guests takes as a guest. Until 2026-11-25 every logon was a guest's.
 //!
 //! A far end given a login ([`admits`]) admits only an AUTHENTICATE for its
 //! user whose `NTProofStr` that password makes over the challenge it sent,
@@ -18,7 +20,7 @@
 use ntlm::response::{nt_hash, nt_response, proof, response_key};
 use ntlm::{Authenticate, Challenge, ClientChallenge};
 use transport::error::Result;
-use transport::{Login, Secured};
+use transport::{Login, Presenting};
 use xcore::SecretKind;
 
 use crate::client::Identity;
@@ -50,23 +52,35 @@ impl Logon {
         }
     }
 
-    /// As `identity`, with the password `secured` holds, read now, the
-    /// response made at `unix_seconds`; a guest's where no secret is named.
+    /// As `identity`, with the password `presenting` presents, read now,
+    /// the response made at `unix_seconds`: for the user its identity's
+    /// value names, and the domain where it names one — `PARTNER\orders` —
+    /// or `identity`'s for the Location's own secret; a guest's where it
+    /// presents none.
     ///
     /// # Errors
     /// Where the secret is not set, is no password, or could not be read.
     pub fn presented(
-        identity: Identity,
-        secured: Option<&Secured>,
+        mut identity: Identity,
+        presenting: Option<&Presenting>,
         unix_seconds: u64,
     ) -> Result<Self> {
-        Ok(match secured {
-            Some(secured) => {
-                let password = secured.as_kind(SecretKind::Password, "smb")?;
-                Self::with_password(identity, password, unix_seconds)
+        let Some(presented) = presenting.and_then(Presenting::password) else {
+            return Ok(Self::guest(identity));
+        };
+        match presented
+            .value()
+            .map(|value| value.split_once('\\').ok_or(value))
+        {
+            Some(Ok((domain, user))) => {
+                identity.domain = domain.to_string();
+                identity.user = user.to_string();
             }
-            None => Self::guest(identity),
-        })
+            Some(Err(user)) => identity.user = user.to_string(),
+            None => {}
+        }
+        let password = presented.text(SecretKind::Password, "smb")?;
+        Ok(Self::with_password(identity, password, unix_seconds))
     }
 
     /// The AUTHENTICATE answering `offered` with `flags`: the `NTLMv2`
