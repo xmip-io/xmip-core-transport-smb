@@ -3,7 +3,7 @@ name = "xmip-core-transport-smb"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-smb"
+repository = "https://github.com/xmip-io/xmip-core-transport-smb"
 description = "SMB transport: one file on a share is one Stream — SMB2 over TCP, one tree, against a server or the in-process one this crate carries. A xmip-core-transport technology."
 publish.workspace = true
 

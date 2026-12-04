@@ -1,6 +1,6 @@
 # xmip-core-transport-smb
 
-SMB transport: one file on a share is one Stream — SMB2 over TCP, one tree, against a server or the in-process one this crate carries. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+SMB transport: one file on a share is one Stream — SMB2 over TCP, one tree, against a server or the in-process one this crate carries. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 The session setup carries the three NTLM messages as MS-NLMP lays them out,
 written and read through `xmip-core-library-ntlm`, the one layout the
@@ -40,7 +40,7 @@ A Receive Location lists, reads and removes on the same kept session. Until 2026
 
 A file is consumed only after the runtime's whole receive cycle. A receive lists the share and hands each file back unread; its body opens the file on its first read and reads it a `READ` (1 MiB at most) at a time as the runtime asks, never whole in memory, closing it at the length its open answered. `Accepted` removes it, opened with delete-on-close and closed, unless `leave_files = true`. `Refused` leaves it where it lies, whatever the setting: a refusal at a transport gate keeps nothing in Xmip, so the file is the only copy. This Location does not receive it again while it is unchanged — the `EndOfFile` and `LastWriteTime` its `QUERY_DIRECTORY` entry carries (`FileDirectoryInformation`); written again, it is a new arrival. What is remembered as refused is the node process's: a node started again receives a refused file once more, and refuses it again. `Failed` leaves it, and the next receive lists it again. The session is locked for one request and its answer, never across a file, so a send on the same session goes between two reads. Until 2026-10-02 a receive read and removed every file before handing it back.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 ## What a send writes
 
@@ -64,4 +64,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
