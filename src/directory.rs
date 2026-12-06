@@ -163,6 +163,7 @@ pub fn status_name(status: u32) -> &'static str {
         wire::STATUS_LOGON_FAILURE => "the logon failed",
         wire::STATUS_BAD_NETWORK_NAME => "no such share",
         wire::STATUS_OBJECT_NAME_NOT_FOUND => "no such file",
+        wire::STATUS_OBJECT_NAME_COLLISION => "the name is taken",
         wire::STATUS_END_OF_FILE => "the end of the file",
         wire::STATUS_NO_MORE_FILES => "no more files",
         _ => "an error",

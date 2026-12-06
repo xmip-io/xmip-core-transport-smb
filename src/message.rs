@@ -1,10 +1,11 @@
 //! The SMB2 command bodies this transport speaks (MS-SMB2 section 2.2):
 //! the request a client sends and the response a server answers, for the
-//! eight commands that carry one file — negotiate, session setup, tree
-//! connect, create, write, read, close and query directory. The fixed
-//! parts and their structure sizes, offsets and dispositions are the
-//! specification's; a directory entry is carried in a simplified shape,
-//! since this crate's own server is the only reader of it.
+//! nine commands that carry one file — negotiate, session setup, tree
+//! connect, create, write, read, close, query directory, and set info,
+//! which renames a sent file into place. The fixed parts and their
+//! structure sizes, offsets and dispositions are the specification's; a
+//! directory entry is carried in a simplified shape, since this crate's
+//! own server is the only reader of it.
 
 use transport::error::{Result, protocol_error};
 
@@ -14,6 +15,8 @@ use crate::wire::{
 
 /// `FILE_OPEN`: open an existing file.
 pub const FILE_OPEN: u32 = 1;
+/// `FILE_CREATE`: create it, refused where it is there.
+pub const FILE_CREATE: u32 = 2;
 /// `FILE_OVERWRITE_IF`: create it, or replace it if it is there.
 pub const FILE_OVERWRITE_IF: u32 = 5;
 /// `FILE_DIRECTORY_FILE`, a create option: open a directory.
@@ -333,6 +336,56 @@ pub fn close_response() -> Vec<u8> {
     out
 }
 
+/// What a rename's `SET_INFO` sets: `SMB2_0_INFO_FILE` and
+/// `FileRenameInformation`.
+const RENAME: [u8; 2] = [1, 10];
+
+/// A `SET_INFO` request renaming `id` to `target`, a name from the share's
+/// root, over a file lying there where `replace` says: the
+/// `FILE_RENAME_INFORMATION_TYPE_2` of MS-FSCC section 2.4.37.2.
+#[must_use]
+pub fn rename_request(id: FileId, target: &str, replace: bool) -> Vec<u8> {
+    let name = codec::utf16::encode(target);
+    let mut out = Vec::new();
+    push_u16(&mut out, 33);
+    out.extend_from_slice(&RENAME);
+    push_u32(&mut out, u32::try_from(20 + name.len()).unwrap_or(u32::MAX));
+    push_u16(&mut out, u16::try_from(HEADER + 32).unwrap_or(u16::MAX));
+    push_u16(&mut out, 0);
+    push_u32(&mut out, 0);
+    out.extend_from_slice(&id.0);
+    // ReplaceIfExists, seven reserved bytes and no root directory.
+    out.push(u8::from(replace));
+    out.extend_from_slice(&[0u8; 15]);
+    push_u32(&mut out, u32::try_from(name.len()).unwrap_or(u32::MAX));
+    out.extend_from_slice(&name);
+    out
+}
+
+/// The file id a rename names, the name it is renamed to, and whether it
+/// replaces a file lying there.
+///
+/// # Errors
+/// Where the `SET_INFO` sets anything but a rename, or is cut short.
+pub fn rename_fields(body: &[u8]) -> Result<(FileId, String, bool)> {
+    if body.get(2..4) != Some(&RENAME[..]) {
+        return Err(protocol_error("a SET_INFO that is no rename"));
+    }
+    let id = FileId::read(body, 16)?;
+    let information = wide_region(body, get_u16(body, 8), get_u32(body, 4))?;
+    let length = usize::try_from(get_u32(information, 16)).unwrap_or(usize::MAX);
+    let name = (information.get(20..20usize.saturating_add(length)))
+        .ok_or_else(|| protocol_error("a new name past the end of the rename"))?;
+    let replace = information.first().is_some_and(|replace| *replace != 0);
+    Ok((id, codec::utf16::decode_lossy(name), replace))
+}
+
+/// A `SET_INFO` response.
+#[must_use]
+pub fn set_info_response() -> Vec<u8> {
+    vec![2, 0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +430,23 @@ mod tests {
         assert_eq!((rid, roff, rlen), (id, 0, 16));
         assert_eq!(read_data(&read_response(b"data")).expect("data"), b"data");
         assert_eq!(close_id(&close_request(id)).expect("close"), id);
+    }
+
+    /// A rename carries its file id, its new name in UTF-16 and whether it
+    /// replaces; a `SET_INFO` that sets anything else is refused.
+    #[test]
+    fn a_rename_round_trips_its_id_name_and_replacing() {
+        let id = FileId::of(7);
+        let request = rename_request(id, "in\\order.edi", true);
+        assert_eq!(
+            rename_fields(&request).expect("rename"),
+            (id, "in\\order.edi".to_string(), true)
+        );
+        let kept = rename_fields(&rename_request(id, "1.edi", false)).expect("kept");
+        assert!(!kept.2, "not over a file lying there");
+        let mut other = request;
+        other[3] = 4;
+        assert!(rename_fields(&other).is_err(), "FileBasicInformation");
+        assert_eq!(set_info_response(), [2, 0]);
     }
 }

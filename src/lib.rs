@@ -13,13 +13,15 @@
 //! Location lists the share and hands each file back unread, read a `READ`
 //! at a time as the runtime asks and removed only when its receive cycle
 //! accepted it ([`connection`]); a refused file is left where it lies and
-//! not received again while it is unchanged. A Send Location creates and
-//! writes each Message's file on the share, named as the file family names
-//! one (`transport::file_name`; ADR-0024, amendment 2026-12-02): the name
-//! it was received under, else its `name` pattern or the identifier.
-//! Either may instead
-//! accept clients directly through [`Session`], one client's worth of
-//! server over one share in memory.
+//! not received again while it is unchanged, and a file a send is still
+//! writing is passed over. A Send Location writes each Message's file
+//! beside its target and renames it into place once whole and kept
+//! ([`placing`]; ADR-0024, amendment 2026-12-05), named as the file family
+//! names one (`transport::file_name`; amendment 2026-12-02): the name it
+//! was received under, else its `name` pattern or the identifier.
+//! [`Session`] is one client's worth of server over one share in memory,
+//! the far end a test stands up (ADR-0051); no Location accepts clients
+//! through it.
 //!
 //! A Location that names a secret logs on with its password, for the
 //! `domain` and `user` its settings name, and one handed a Party's
@@ -37,8 +39,8 @@
 //! SMB has artifacts and its byte-range and share-mode locks, but a whole
 //! file taken and removed needs none of them, so [`Transport::claims`]
 //! answers [`NoNativeClaim`], ADR-0024 clause 5: a producer writes to a
-//! temporary name and renames, or a Location waits for a listing to stop
-//! changing.
+//! temporary name and renames, as this crate's Send Location does, or a
+//! Location waits for a listing to stop changing.
 //!
 //! The origin URI carries what the server knew: `smb://server/share/name`.
 //! A Send Location names the empty target, its server and share; a test or
@@ -59,6 +61,8 @@ pub mod directory;
 pub mod logon;
 #[cfg(feature = "default")]
 pub mod message;
+#[cfg(feature = "default")]
+pub mod placing;
 #[cfg(feature = "default")]
 pub mod session;
 #[cfg(feature = "default")]
@@ -81,6 +85,8 @@ use net::Target;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
+use transport::claim::{Claimant, may_arrive};
+#[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::listening::{Accepting, Listening};
@@ -90,7 +96,7 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 use transport::{ArrivalIdentity, file_name::Naming, socket, taken::Taken};
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Channel, Configured, Directions, Form, Frame, NoNativeClaim, Pool, Refused,
+    Arrived, Channel, Configured, Directions, Form, Frame, NoNativeClaim, NodeStart, Pool, Refused,
     ResourceClaim, Transport,
 };
 #[cfg(feature = "default")]
@@ -107,6 +113,9 @@ pub struct SmbTransport {
     share: String,
     /// How a send names the file it writes: its Location's `name` pattern.
     naming: Naming,
+    /// Who a send's file beside its target names: the node once it is
+    /// given one ([`Configured::on_node`]), this process before.
+    claimant: Claimant,
     /// The domain and the user its settings name: the Location's own
     /// secret's, `DOMAIN\user`, or a guest's.
     domain: String,
@@ -137,6 +146,7 @@ impl SmbTransport {
             server: server.into(),
             share: share.into(),
             naming: Naming::default(),
+            claimant: Claimant::process(),
             domain: "WORKGROUP".to_string(),
             user: "xmip".to_string(),
             presenting: None,
@@ -276,7 +286,8 @@ impl Transport for SmbTransport {
         transport::Waiting::Polled("a receive lists the share and returns")
     }
 
-    /// Every file on the share, listed on the session kept for the server
+    /// Every file on the share but one a send is still writing beside its
+    /// target ([`may_arrive`]), listed on the session kept for the server
     /// and share — set up on the first receive — and handed back unread:
     /// each body opens the file on its first read and reads it a `READ` at
     /// a time as the runtime asks; `Accepted` removes it (opened with
@@ -289,7 +300,8 @@ impl Transport for SmbTransport {
             &format!("{}/{}", self.server, self.share),
             || self.connect().map(Connection::new),
             |connection| {
-                let listed = connection.with(|client| client.list("*"))?;
+                let mut listed = connection.with(|client| client.list("*"))?;
+                listed.retain(|(name, _)| may_arrive(name));
                 let listed = self
                     .refused
                     .sift(listed, |(name, _)| name, |(_, stamp)| Some(*stamp));
@@ -310,10 +322,10 @@ impl Transport for SmbTransport {
         transport::Sending::Streamed("each WRITE carries the next piece of the body as it is read")
     }
 
-    /// Create, write and close the file on the session kept for the server
-    /// and share, set up on the first send to them, named as the Message
-    /// says ([`Naming::placed`]); the name a test or a tool gave, where it
-    /// sent bytes it holds.
+    /// The file put in place on the session kept for the server and share,
+    /// set up on the first send to them ([`Client::place`]), named as the
+    /// Message says ([`Naming::placed`]); the name a test or a tool gave,
+    /// where it sent bytes it holds.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let (server, share, path) = self.resolve(target)?;
         let place = format!("{server}/{share}");
@@ -321,14 +333,12 @@ impl Transport for SmbTransport {
         self.sessions.exchange(
             &place,
             || self.connect_to(server, share).map(Connection::new),
-            |connection| {
-                connection.with(|client| {
-                    let id = client.create(&name)?;
-                    client.write_all(id, &outgoing)?;
-                    client.close(id)
-                })
-            },
+            |connection| connection.with(|client| client.place(&self.claimant, &name, &outgoing)),
         )
+    }
+
+    fn holds_back(&self) -> Option<&'static str> {
+        Some("the file is written beside its target and renamed into place once kept")
     }
 
     fn claims(&self) -> Option<&dyn ResourceClaim> {
@@ -379,6 +389,13 @@ impl Configured for SmbTransport {
     /// The identity it is handed, its secret read at each session setup.
     fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
         self.presenting = Some(presenting);
+        Ok(self)
+    }
+
+    /// The node a send's file beside its target names, as the file family
+    /// names it (`transport::claim::Claimant::of`).
+    fn on_node(mut self, node: &NodeStart) -> Result<Self> {
+        self.claimant = Claimant::of(node);
         Ok(self)
     }
 }

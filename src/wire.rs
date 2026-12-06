@@ -41,6 +41,8 @@ pub const READ: u16 = 0x0008;
 pub const WRITE: u16 = 0x0009;
 /// `SMB2 QUERY_DIRECTORY`.
 pub const QUERY_DIRECTORY: u16 = 0x000E;
+/// `SMB2 SET_INFO`, which renames a file.
+pub const SET_INFO: u16 = 0x0011;
 
 /// `STATUS_SUCCESS`.
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;
@@ -53,6 +55,8 @@ pub const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
 pub const STATUS_LOGON_FAILURE: u32 = 0xC000_006D;
 /// `STATUS_OBJECT_NAME_NOT_FOUND`.
 pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
+/// `STATUS_OBJECT_NAME_COLLISION`, a name that is already there.
+pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 /// `STATUS_BAD_NETWORK_NAME`, no such share.
 pub const STATUS_BAD_NETWORK_NAME: u32 = 0xC000_00CC;
 /// `STATUS_END_OF_FILE`.

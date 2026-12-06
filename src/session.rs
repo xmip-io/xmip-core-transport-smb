@@ -6,10 +6,12 @@
 //! `NTLMSSP` challenge and admits the logon — only the login it is given,
 //! where it is given one ([`crate::logon::admits`]), answering any other
 //! `STATUS_LOGON_FAILURE`, and as a guest otherwise — connects the one
-//! tree, and serves create, write, read, close and query-directory over the
-//! files in memory. A
-//! file the client wrote is handed up as a Stream when it is closed; a
-//! file opened to delete is removed then. One tree, one file at a time.
+//! tree, and serves create, write, read, rename, close and query-directory
+//! over the files in memory. A file the client wrote is handed up as a
+//! Stream when it is closed, and a sent file written beside its target
+//! when the handle that renamed it into place is, never under the name it
+//! was written as (`session/arrival.rs`); a file opened to delete is
+//! removed as it is closed. One tree, one file at a time.
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
@@ -28,6 +30,8 @@ use crate::directory::{self, Stamp, Written};
 use crate::message::{self, FileId};
 use crate::wire::{self, Message};
 
+mod arrival;
+
 /// The share this session serves.
 pub const SHARE: &str = "xmip";
 
@@ -40,7 +44,9 @@ pub enum Event {
     Created(String),
     /// The client wrote this many bytes to this name.
     Written(String, usize),
-    /// The client closed a file it had written; here is the Stream.
+    /// A file arrived whole: the client closed one it wrote, or a sent file
+    /// it renamed into place, under a name that may arrive; here is the
+    /// Stream.
     Committed(Taken),
     /// The client read this name.
     Read(String),
@@ -227,6 +233,7 @@ impl Session {
             wire::WRITE => self.on_write(request),
             wire::READ => self.on_read(request),
             wire::CLOSE => self.on_close(request),
+            wire::SET_INFO => self.on_rename(request),
             wire::QUERY_DIRECTORY => self.on_query(request),
             wire::TREE_DISCONNECT => {
                 self.answer(request, wire::STATUS_SUCCESS, vec![4, 0, 0, 0])?;
@@ -241,11 +248,19 @@ impl Session {
     fn on_create(&mut self, request: &Message) -> Result<Option<Event>> {
         let (name, disposition, options) = message::create_fields(&request.body)?;
         let directory = options & message::FILE_DIRECTORY != 0;
-        if !directory && disposition == message::FILE_OPEN && !self.files.contains_key(&name) {
+        let there = self.files.contains_key(&name);
+        if !directory && disposition == message::FILE_OPEN && !there {
             self.answer(request, wire::STATUS_OBJECT_NAME_NOT_FOUND, Vec::new())?;
             return Ok(None);
         }
-        if disposition == message::FILE_OVERWRITE_IF {
+        if disposition == message::FILE_CREATE && there {
+            self.answer(request, wire::STATUS_OBJECT_NAME_COLLISION, Vec::new())?;
+            return Ok(None);
+        }
+        if matches!(
+            disposition,
+            message::FILE_CREATE | message::FILE_OVERWRITE_IF
+        ) {
             self.files.insert(name.clone(), Vec::new());
             self.written.touch(&name);
         }
@@ -322,26 +337,6 @@ impl Session {
             message::read_response(&bytes[start..end]),
         )?;
         Ok(Some(Event::Read(name)))
-    }
-
-    fn on_close(&mut self, request: &Message) -> Result<Option<Event>> {
-        let id = message::close_id(&request.body)?;
-        let open = self.handles.remove(&id.0);
-        self.answer(request, wire::STATUS_SUCCESS, message::close_response())?;
-        let Some(open) = open else {
-            return Ok(None);
-        };
-        if open.delete_on_close {
-            self.files.remove(&open.name);
-            self.written.forget(&open.name);
-            return Ok(Some(Event::Removed(open.name)));
-        }
-        if open.written {
-            let bytes = self.files.get(&open.name).cloned().unwrap_or_default();
-            let origin = format!("smb://{}/{}/{}", self.peer, self.tree, open.name);
-            return Ok(Some(Event::Committed(Taken::new(origin, bytes))));
-        }
-        Ok(None)
     }
 
     fn on_query(&mut self, request: &Message) -> Result<Option<Event>> {

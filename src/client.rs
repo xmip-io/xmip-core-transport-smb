@@ -1,6 +1,7 @@
 //! Xmip's side of one connection to an SMB2 server: negotiate the 2.0.2
 //! dialect, set up a session with the `NTLMSSP` tokens, connect the tree,
-//! then create, write, read, close and list one file on the share.
+//! then create, write, read, rename, remove, close and list files on the
+//! share.
 //!
 //! The session setup carries the tokens of the [`Logon`] it is given: an
 //! identity's, which its mechanism's presenter says — ntlm's NEGOTIATE, then
@@ -160,19 +161,39 @@ impl Client {
     ///
     /// # Errors
     /// Where there is no such file, or the server refused.
-    pub fn open_to_delete(&mut self, name: &str) -> Result<FileId> {
+    fn open_to_delete(&mut self, name: &str) -> Result<FileId> {
         let request =
             message::create_request(name, message::FILE_OPEN, message::FILE_DELETE_ON_CLOSE);
         Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
     }
 
-    /// Create `name`, replacing it if it is there, and its handle.
+    /// Create `name`, never over a file lying there, and its handle.
+    ///
+    /// # Errors
+    /// Where the name is taken, or the server refused.
+    pub fn create(&mut self, name: &str) -> Result<FileId> {
+        let request = message::create_request(name, message::FILE_CREATE, 0);
+        Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
+    }
+
+    /// `id` renamed to `target`, a name from the share's root, replacing a
+    /// file lying there (`SET_INFO` with `FileRenameInformation` and
+    /// `ReplaceIfExists`).
     ///
     /// # Errors
     /// Where the server refused.
-    pub fn create(&mut self, name: &str) -> Result<FileId> {
-        let request = message::create_request(name, message::FILE_OVERWRITE_IF, 0);
-        Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
+    pub fn rename(&mut self, id: FileId, target: &str) -> Result<()> {
+        self.call(wire::SET_INFO, message::rename_request(id, target, true))?;
+        Ok(())
+    }
+
+    /// Remove `name`: opened to be removed as it is closed, and closed.
+    ///
+    /// # Errors
+    /// Where there is no such file, or the server refused.
+    pub fn remove(&mut self, name: &str) -> Result<()> {
+        let id = self.open_to_delete(name)?;
+        self.close(id)
     }
 
     /// Open the share's root directory.

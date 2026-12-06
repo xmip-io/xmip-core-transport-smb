@@ -62,10 +62,7 @@ impl Connection {
         let connection = self.clone();
         let removing = name.clone();
         let told = Acknowledgement::deferred(move |verdict| match verdict {
-            Verdict::Accepted if remove => connection.with(|client| {
-                let handle = client.open_to_delete(&removing)?;
-                client.close(handle)
-            }),
+            Verdict::Accepted if remove => connection.with(|client| client.remove(&removing)),
             Verdict::Accepted | Verdict::Refused(_) | Verdict::Failed => Ok(()),
         });
         let acknowledgement = refused.remembering(name.clone(), stamp, told);
