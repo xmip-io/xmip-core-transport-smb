@@ -42,10 +42,8 @@ impl FileId {
     /// hands out an id no open file shares.
     #[must_use]
     pub fn of(seed: u64) -> Self {
-        let mut id = [0u8; 16];
-        id[0..8].copy_from_slice(&seed.to_le_bytes());
-        id[8..16].copy_from_slice(&seed.rotate_left(32).to_le_bytes());
-        Self(id)
+        let halves = u128::from(seed) | (u128::from(seed.rotate_left(32)) << 64);
+        Self(halves.to_le_bytes())
     }
 
     /// The sixteen bytes next off `fields`.
@@ -71,24 +69,32 @@ pub fn negotiate_response() -> Vec<u8> {
     out
 }
 
-/// A `SESSION_SETUP` request or response carrying `token` as its security
-/// buffer; the request's fixed part is twenty-four bytes, the response's
-/// eight.
+/// A `SESSION_SETUP` request carrying `token` as its security buffer, past
+/// a fixed part of twenty-four bytes.
 ///
 /// # Errors
 /// Where `token` is longer than its length field says.
-pub fn session_setup(is_response: bool, token: &[u8]) -> Result<Vec<u8>> {
+pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
     let length: u16 = counted(token.len(), "a security token")?;
     let mut out = Vec::new();
-    if is_response {
-        out.u16_le(9)
-            .u16_le(0)
-            .u16_le(HEADER_SIZE + 8)
-            .u16_le(length);
-    } else {
-        out.u16_le(25).byte(0).byte(0).u32_le(0).u32_le(0);
-        out.u16_le(HEADER_SIZE + 24).u16_le(length).u64_le(0);
-    }
+    out.u16_le(25).byte(0).byte(0).u32_le(0).u32_le(0);
+    out.u16_le(HEADER_SIZE + 24).u16_le(length).u64_le(0);
+    out.bytes(token);
+    Ok(out)
+}
+
+/// A `SESSION_SETUP` response carrying `token` as its security buffer, past
+/// a fixed part of eight bytes.
+///
+/// # Errors
+/// Where `token` is longer than its length field says.
+pub fn session_setup_response(token: &[u8]) -> Result<Vec<u8>> {
+    let length: u16 = counted(token.len(), "a security token")?;
+    let mut out = Vec::new();
+    out.u16_le(9)
+        .u16_le(0)
+        .u16_le(HEADER_SIZE + 8)
+        .u16_le(length);
     out.bytes(token);
     Ok(out)
 }
@@ -221,18 +227,18 @@ pub fn write_request(id: FileId, offset: u64, data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The file id, offset and data a write carries.
+/// The file id, offset and data a write carries, the data borrowed from
+/// `body`.
 ///
 /// # Errors
 /// Where the fixed part is cut short or the data runs past the message.
-pub fn write_fields(body: &[u8]) -> Result<(FileId, u64, Vec<u8>)> {
+pub fn write_fields(body: &[u8]) -> Result<(FileId, u64, &[u8])> {
     let mut fields = Cursor::new(body);
     fields.skip(2)?;
     let (data_offset, length) = (fields.u16_le()?, fields.u32_le()?);
     let offset = fields.u64_le()?;
     let id = FileId::take(&mut fields)?;
-    let data = region(body, data_offset, length)?;
-    Ok((id, offset, data.to_vec()))
+    Ok((id, offset, region(body, data_offset, length)?))
 }
 
 /// A `WRITE` response reporting `count` bytes written.
@@ -344,7 +350,7 @@ pub fn rename_request(id: FileId, target: &str, replace: bool) -> Result<Vec<u8>
     let name = codec::utf16::encode(target);
     let mut out = Vec::new();
     out.u16_le(33).bytes(&RENAME);
-    out.u32_le(counted(20 + name.len(), "a rename")?);
+    out.u32_le(counted(name.len().saturating_add(20), "a rename")?);
     out.u16_le(HEADER_SIZE + 32)
         .u16_le(0)
         .u32_le(0)
@@ -373,9 +379,9 @@ pub fn rename_fields(body: &[u8]) -> Result<(FileId, String, bool)> {
     let mut information = Cursor::new(region(body, offset, length)?);
     let replace = information.byte()? != 0;
     information.skip(15)?;
-    let length = usize::try_from(information.u32_le()?).unwrap_or(usize::MAX);
+    let length = information.u32_le()? as usize;
     let name = (information.take(length))
-        .map_err(|_| protocol_error("a new name past the end of the rename"))?;
+        .map_err(|e| protocol_error(format!("the new name in a rename: {e}")))?;
     Ok((id, codec::utf16::decode_lossy(name), replace))
 }
 
@@ -386,18 +392,24 @@ pub fn set_info_response() -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test indexes what it built: a panic there is the test's failure"
+)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
     fn a_session_setup_and_a_tree_connect_carry_their_out_of_line_fields() {
-        let token = b"NTLMSSP\0token".to_vec();
+        let token = b"NTLMSSP\0token";
         assert_eq!(
-            session_token(&session_setup(false, &token).expect("req")).expect("req"),
+            session_token(&session_setup_request(token).expect("req")).expect("req"),
             token
         );
         assert_eq!(
-            session_token(&session_setup(true, &token).expect("resp")).expect("resp"),
+            session_token(&session_setup_response(token).expect("resp")).expect("resp"),
             token
         );
         let path = r"\\server\share";
@@ -420,7 +432,7 @@ mod tests {
         assert_eq!((created_id, len), (id, 7));
         let request = write_request(id, 8, b"\0\xff").expect("request");
         let (wid, off, data) = write_fields(&request).expect("write");
-        assert_eq!((wid, off, data), (id, 8, b"\0\xff".to_vec()));
+        assert_eq!((wid, off, data), (id, 8, &b"\0\xff"[..]));
         assert_eq!(written(&write_response(2)).expect("count"), 2);
         let (rid, roff, rlen) = read_fields(&read_request(id, 0, 16)).expect("read");
         assert_eq!((rid, roff, rlen), (id, 0, 16));
@@ -446,7 +458,7 @@ mod tests {
         );
         let mut other = request;
         other[3] = 4;
-        assert!(rename_fields(&other).is_err(), "FileBasicInformation");
+        assert_matches!(rename_fields(&other), Err(_), "FileBasicInformation");
         assert_eq!(set_info_response(), [2, 0]);
     }
 
@@ -455,19 +467,20 @@ mod tests {
     /// refused.
     #[test]
     fn a_body_cut_short_and_a_name_its_field_cannot_say_are_refused() {
-        assert!(written(&[17, 0]).is_err(), "a write response cut short");
-        assert!(created(&[0; 60]).is_err(), "a create response with no id");
-        assert!(read_data(&[17]).is_err(), "a read response cut short");
-        assert!(session_token(&[]).is_err(), "no fixed part");
+        assert_matches!(written(&[17, 0]), Err(_), "a write response cut short");
+        assert_matches!(created(&[0; 60]), Err(_), "a create response with no id");
+        assert_matches!(read_data(&[17]), Err(_), "a read response cut short");
+        assert_matches!(session_token(&[]), Err(_), "no fixed part");
         let long = "x".repeat(40_000);
         let refused = create_request(&long, FILE_CREATE, 0).expect_err("over a u16");
         assert!(
             refused.message.contains("a file name of 80000 bytes"),
             "{refused}"
         );
-        assert!(tree_connect_request(&long).is_err());
-        assert!(
-            session_setup(false, long.as_bytes()).is_ok(),
+        assert_matches!(tree_connect_request(&long), Err(_));
+        assert_matches!(
+            session_setup_request(long.as_bytes()),
+            Ok(_),
             "40000 bytes fit"
         );
     }

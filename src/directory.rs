@@ -99,11 +99,13 @@ pub fn id(body: &[u8]) -> Result<FileId> {
 /// Where an entry or the listing is longer than its length field says.
 pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    for (index, (name, stamp)) in files.iter().enumerate() {
-        let start = buffer.len();
+    let mut entries = files.iter().peekable();
+    while let Some((name, stamp)) = entries.next() {
         let encoded = codec::utf16::encode(name);
-        let aligned = (ENTRY + encoded.len()).next_multiple_of(8);
-        let next = if index + 1 == files.len() { 0 } else { aligned };
+        let aligned = (ENTRY.checked_add(encoded.len()))
+            .and_then(|length| length.checked_next_multiple_of(8))
+            .ok_or_else(|| protocol_error("a directory entry past the address space"))?;
+        let next = if entries.peek().is_some() { aligned } else { 0 };
         buffer.u32_le(counted(next, "a directory entry")?).u32_le(0);
         // Created, accessed, written and changed: written is what is kept.
         for time in [stamp.written; 4] {
@@ -116,7 +118,9 @@ pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
         buffer.u32_le(counted(encoded.len(), "a file name")?);
         buffer.bytes(&encoded);
         if next != 0 {
-            buffer.resize(start + aligned, 0);
+            // Every entry starts aligned, so zeros to the next eight are
+            // the entry's own padding.
+            buffer.resize(buffer.len().next_multiple_of(8), 0);
         }
     }
     let mut out = Vec::new();
@@ -146,13 +150,11 @@ pub fn names(body: &[u8]) -> Result<Vec<Listed>> {
         entry.skip(END_OF_FILE - LAST_WRITE - 8)?;
         let length = entry.u64_le()?;
         entry.skip(NAME_LENGTH - END_OF_FILE - 8)?;
-        let name_length = usize::try_from(entry.u32_le()?).unwrap_or(usize::MAX);
+        let name_length = entry.u32_le()? as usize;
         let name = (entry.take(name_length))
-            .map_err(|_| protocol_error("a directory entry past the buffer"))?;
+            .map_err(|e| protocol_error(format!("a directory entry's name: {e}")))?;
         listed.push((codec::utf16::decode_lossy(name), Stamp { length, written }));
-        let rest = usize::try_from(next)
-            .ok()
-            .and_then(|next| entries.get(next..));
+        let rest = entries.get(next as usize..);
         match rest {
             Some(rest) if next != 0 => entries = rest,
             _ => break,
@@ -177,7 +179,13 @@ pub fn status_name(status: u32) -> &'static str {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test indexes what it built: a panic there is the test's failure"
+)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -216,8 +224,8 @@ mod tests {
         assert_eq!(names(&response).expect("one"), [two[0].clone()]);
         // The first entry's name length, at sixty past its start.
         response[68..72].copy_from_slice(&999_u32.to_le_bytes());
-        assert!(names(&response).is_err(), "a name past the buffer");
-        assert!(names(&[9, 0]).is_err(), "no fixed part");
+        assert_matches!(names(&response), Err(_), "a name past the buffer");
+        assert_matches!(names(&[9, 0]), Err(_), "no fixed part");
     }
 
     #[test]

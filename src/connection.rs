@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
 use transport::body::chunked;
-use transport::error::Result;
+use transport::error::{Result, protocol_error};
 use transport::pool::Pooled;
 use transport::{Acknowledgement, Arrived, Refused, Verdict};
 
@@ -111,26 +111,27 @@ impl ShareFile {
             None
         };
         if let Some(chunk) = read {
-            self.offset += chunk.len() as u64;
+            drop(client);
+            self.offset = (self.offset.checked_add(chunk.len() as u64))
+                .ok_or_else(|| protocol_error("a file past what an offset says"))?;
             return Ok(Some(chunk));
         }
+        let closed = client.close(id);
+        drop(client);
         self.open = None;
         // Past the start, so a read after the end opens nothing.
         self.offset = self.offset.max(1);
-        client.close(id)?;
-        Ok(None)
+        closed.map(|()| None)
     }
 }
 
 impl Drop for ShareFile {
-    /// A body let go before its end closes the file it opened.
+    /// A body let go before its end has the file it opened closed before
+    /// the session's next request: a drop neither waits on the server nor
+    /// fails (C-DTOR-BLOCK; until 2026-12-09 it closed the file here).
     fn drop(&mut self) {
         if let Some((id, _)) = self.open.take() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a drop never fails; a file the close leaves open goes with the session"
-            )]
-            let _ = self.connection.client().close(id);
+            self.connection.client().close_later(id);
         }
     }
 }

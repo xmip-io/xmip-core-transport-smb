@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// It reads bytes a Party sent: SMB2 messages and their fields.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive as files on an SMB share. One file is one Stream,
 //! its name kept beside it.
@@ -216,7 +218,7 @@ impl SmbTransport {
     }
 
     /// The user a logon presents, `DOMAIN\user`: a Party's `value` as it is
-    /// where it names its domain, `PARTNER\orders`; in the Location's
+    /// where it names its domain, `PARTY-X\orders`; in the Location's
     /// `domain` where it names none; the `domain` and `user` the settings
     /// name for the Location's own secret, which has no value.
     fn named(&self, value: Option<&str>) -> String {
@@ -440,8 +442,13 @@ impl Loopback for SmbTransport {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test indexes what it built: a panic there is the test's failure"
+)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use transport::payload::edge_payloads;
@@ -471,7 +478,7 @@ mod tests {
         assert_eq!(SmbTransport::OWN, [Form::new(Frame::Token, "NTLM")]);
         // The domain a logon is in: the one a Party's value names, else
         // the Location's, as the settings name both for its own secret.
-        assert_eq!(built.named(Some("PARTNER\\orders")), "PARTNER\\orders");
+        assert_eq!(built.named(Some("PARTY-X\\orders")), "PARTY-X\\orders");
         assert_eq!(built.named(Some("orders")), "PARTY\\orders");
         assert_eq!(built.named(None), "PARTY\\xmip");
         assert!(!built.delete_after_retrieve);
@@ -531,7 +538,7 @@ mod tests {
                     outgoing.of_message(message),
                 )?;
             }
-            Ok::<_, transport::TransportError>(())
+            Ok::<_, TransportError>(())
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
         let stored: Vec<Taken> = (0..3)
@@ -555,9 +562,9 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = SmbTransport::loopback();
-        assert!(pair.ceiling().is_none());
+        assert_matches!(pair.ceiling(), None);
         for (name, payload) in edge_payloads() {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -582,7 +589,7 @@ mod tests {
                 .into_iter()
                 .map(Arrived::taken)
                 .collect::<Result<Vec<_>>>()?;
-            Ok::<_, transport::TransportError>((first, again))
+            Ok::<_, TransportError>((first, again))
         });
         let mut files = BTreeMap::new();
         files.insert("1.edi".to_string(), b"UNA:+.? '".to_vec());
@@ -630,7 +637,7 @@ mod tests {
             acknowledgement.acknowledge(transport::Verdict::Failed)?;
             let again = transport::arrived::one_arrival(near.receive()?, "listed again")?;
             let taken = again.taken()?;
-            Ok::<_, transport::TransportError>((read, taken, near.receive()?.len()))
+            Ok::<_, TransportError>((read, taken, near.receive()?.len()))
         });
         let files = BTreeMap::from([("1.bin".to_string(), long)]);
         let mut session = far_end
@@ -671,7 +678,7 @@ mod tests {
             drop(body);
             acknowledgement
                 .acknowledge(transport::Verdict::Refused(transport::Refusal::Forbidden))?;
-            Ok::<_, transport::TransportError>((unchanged, read, near.receive()?.len()))
+            Ok::<_, TransportError>((unchanged, read, near.receive()?.len()))
         });
         let files = BTreeMap::from([("1.bin".to_string(), b"refused".to_vec())]);
         let mut session = far_end
@@ -742,7 +749,7 @@ mod tests {
             // A send on the same kept session says the receives are done.
             near.send("received.edi", b"received")?;
             going.recv().expect("go");
-            Ok::<_, transport::TransportError>((near.receive()?, near.sessions.opened()))
+            Ok::<_, TransportError>((near.receive()?, near.sessions.opened()))
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
         let marker = session.next_store().expect("served").expect("the marker");
@@ -775,13 +782,13 @@ mod tests {
         ];
         let near = SmbTransport::open(&format!("smb://{address}"), Applies::Send, &given)
             .expect("built")
-            .presenting(fixture::own(kept.secured("partner-x.smb")))
+            .presenting(fixture::own(kept.secured("location.smb")))
             .expect("kept");
         let unset = near.send("1.edi", b"x").expect_err("not set");
         assert!(unset.retryable, "asked again at the next session setup");
         assert!(unset.message.contains("is not set"), "{unset}");
 
-        kept.set("partner-x.smb", Password, &format!("{drawn}-wrong"));
+        kept.set("location.smb", Password, &format!("{drawn}-wrong"));
         let sending = near.clone();
         let sender = std::thread::spawn(move || sending.send("1.edi", b"x").err());
         let refused = far_end.accept_one(&listener).expect_err("refused");
@@ -793,8 +800,8 @@ mod tests {
         );
         assert!(!wrong.retryable, "{wrong}");
 
-        kept.set("partner-x.smb", Password, &drawn);
-        let sending = near.clone();
+        kept.set("location.smb", Password, &drawn);
+        let sending = near;
         let sender = std::thread::spawn(move || sending.send("1.edi", b"right"));
         let mut session = far_end.accept_one(&listener).expect("admitted");
         let stored = session.next_store().expect("stored").expect("one");
@@ -813,7 +820,7 @@ mod tests {
         let theirs = Kept::drawn();
         kept.set("party-x.smb", Password, &theirs);
         let secured = kept.secured("party-x.smb");
-        let party = fixture::party("party-x", "PARTNER\\party-x-user", secured);
+        let party = fixture::party("party-x", "PARTY-X\\party-x-user", secured);
         assert!(!format!("{party:?}").contains(&theirs), "{party:?}");
         let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE)
             .admitting(transport::Login::new("party-x-user", &theirs))
@@ -860,8 +867,8 @@ mod tests {
     #[test]
     fn the_wrong_share_a_missing_file_and_a_bad_target_are_refused() {
         let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(2));
-        assert!(far_end.resolve("a/b").is_err(), "not a name");
-        assert!(far_end.resolve("smb://h").is_err(), "no share");
+        assert_matches!(far_end.resolve("a/b"), Err(_), "not a name");
+        assert_matches!(far_end.resolve("smb://h"), Err(_), "no share");
         assert_eq!(
             far_end.resolve("smb://h/only").expect("a share alone"),
             ("h", "only", "")

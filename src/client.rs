@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Exchange, Step, socket};
+use transport::{Exchange, Said, Step, socket};
 
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
 use ntlm::{Authenticate, Challenge, Negotiate};
@@ -73,6 +73,9 @@ pub struct Client {
     session_id: u64,
     tree_id: u32,
     next_message_id: u64,
+    /// Files a body let go of before its end: closed before the next
+    /// request, so letting go never waits on the server.
+    let_go: Vec<FileId>,
 }
 
 impl Client {
@@ -96,6 +99,7 @@ impl Client {
             session_id: 0,
             tree_id: 0,
             next_message_id: 0,
+            let_go: Vec::new(),
         };
         client.negotiate()?;
         client.session_setup(logon)?;
@@ -113,9 +117,9 @@ impl Client {
         match logon {
             Logon::Presented(mut presentation) => {
                 let negotiate = token(presentation.step(&[])?)?;
-                let challenge = self.offered(&negotiate)?;
+                let challenge = self.offered(negotiate.bytes())?;
                 let authenticate = token(presentation.step(&challenge)?)?;
-                self.logged_on(&authenticate)
+                self.logged_on(authenticate.bytes())
             }
             Logon::Guest { domain, user } => {
                 let challenge = self.offered(&Negotiate::new(GUEST).to_bytes())?;
@@ -135,7 +139,7 @@ impl Client {
     /// The first leg: `negotiate` goes, and the server's CHALLENGE comes
     /// back as it came, with the session it opened.
     fn offered(&mut self, negotiate: &[u8]) -> Result<Vec<u8>> {
-        let setup = message::session_setup(false, negotiate)?;
+        let setup = message::session_setup_request(negotiate)?;
         let request = Message::request(wire::SESSION_SETUP, self.take_id(), setup);
         let challenge = self.exchange(&request)?;
         if challenge.status != wire::STATUS_MORE_PROCESSING {
@@ -150,7 +154,7 @@ impl Client {
     fn logged_on(&mut self, authenticate: &[u8]) -> Result<()> {
         let answer = self.call(
             wire::SESSION_SETUP,
-            message::session_setup(false, authenticate)?,
+            message::session_setup_request(authenticate)?,
         )?;
         if answer.status != wire::STATUS_SUCCESS {
             return Err(status_error("the logon", answer.status));
@@ -237,7 +241,9 @@ impl Client {
                     chunk.len()
                 )));
             }
-            offset += written as u64;
+            offset = offset
+                .checked_add(written as u64)
+                .ok_or_else(|| protocol_error("a file past what an offset says"))?;
             Ok(())
         })?;
         Ok(())
@@ -285,6 +291,12 @@ impl Client {
         Ok(())
     }
 
+    /// Close `id` before the next request: what a body let go of before its
+    /// end asks as it is dropped, which neither waits nor fails.
+    pub fn close_later(&mut self, id: FileId) {
+        self.let_go.push(id);
+    }
+
     /// Log off and hang up.
     ///
     /// # Errors
@@ -297,7 +309,8 @@ impl Client {
 
     fn take_id(&mut self) -> u64 {
         let id = self.next_message_id;
-        self.next_message_id += 1;
+        // One session never sends 2^64 messages.
+        self.next_message_id = id.wrapping_add(1);
         id
     }
 
@@ -308,6 +321,14 @@ impl Client {
     /// One message and its answer; a status other than success or `allow`
     /// is the error it names.
     fn call_allowing(&mut self, command: u16, body: Vec<u8>, allow: u32) -> Result<Message> {
+        for id in std::mem::take(&mut self.let_go) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a file nobody reads; the request that follows says whether the session \
+                          holds, and the session's end closes what this leaves"
+            )]
+            let _ = self.close(id);
+        }
         let mut request = Message::request(command, self.take_id(), body);
         request.session_id = self.session_id;
         request.tree_id = self.tree_id;
@@ -338,11 +359,12 @@ impl Pooled for Client {
     }
 }
 
-/// The security token a presentation's `step` says; a presentation that
-/// ended before the session setup did is refused.
-fn token(step: Step) -> Result<Vec<u8>> {
+/// The security token a presentation's `step` says, kept as it was said so
+/// it is zeroed as it is dropped; a presentation that ended before the
+/// session setup did is refused.
+fn token(step: Step) -> Result<Said> {
     match step {
-        Step::Send(said) => Ok(said.bytes().to_vec()),
+        Step::Send(said) => Ok(said),
         Step::Done => Err(TransportError::permanent(
             "the logon's presentation ended before the session setup did",
         )),

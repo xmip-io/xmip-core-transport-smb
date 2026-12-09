@@ -29,6 +29,10 @@ fn secs(n: u64) -> Duration {
 }
 
 /// The far end and the near end that sets up a session on it.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's setting up: a bind that fails is the test's failure"
+)]
 fn ends() -> (SmbTransport, std::net::TcpListener, SmbTransport) {
     let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(5));
     let (listener, address) = far_end.bind().expect("binding");

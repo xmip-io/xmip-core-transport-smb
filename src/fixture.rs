@@ -26,7 +26,12 @@ const FLAGS: u32 = NEGOTIATE_UNICODE | NEGOTIATE_NTLM;
 
 /// An AUTHENTICATE for `user` in `domain`, its `NTLMv2` response the one
 /// `password` makes over the server's `challenge`, and `Z(24)` its LM one.
-pub fn authenticate(domain: &str, user: &str, password: &str, challenge: [u8; 8]) -> Authenticate {
+pub(crate) fn authenticate(
+    domain: &str,
+    user: &str,
+    password: &str,
+    challenge: [u8; 8],
+) -> Authenticate {
     let key = response_key(&nt_hash(password), user, domain);
     let blob = ClientChallenge::at(1_800_000_000).to_blob(codec::random::array());
     Authenticate {
@@ -41,7 +46,7 @@ pub fn authenticate(domain: &str, user: &str, password: &str, challenge: [u8; 8]
 
 /// The Location's own secret `secured`, going out in the security token
 /// SMB carries it in, by the stand-in.
-pub fn own(secured: Secured) -> Presenting {
+pub(crate) fn own(secured: Secured) -> Presenting {
     Presenting::own(secured, vec![by()])
 }
 
@@ -51,14 +56,18 @@ pub fn own(secured: Secured) -> Presenting {
 /// # Panics
 ///
 /// Never: one identity is handed.
-pub fn party(party: &str, value: &str, secured: Secured) -> Presenting {
+pub(crate) fn party(party: &str, value: &str, secured: Secured) -> Presenting {
     let presented = Presented::new(value, secured, vec![by()]);
     Presenting::party(party, vec![presented]).expect("an identity")
 }
 
 /// The stand-in, in the form SMB's own secret goes out in.
 fn by() -> (Arc<dyn Presenter>, Form) {
-    (Arc::new(Ntlm), SmbTransport::OWN[0])
+    let form = SmbTransport::OWN.first().copied();
+    (
+        Arc::new(Ntlm),
+        form.expect("SMB names the form its own secret goes out in"),
+    )
 }
 
 /// A stand-in for ntlm's presenter.

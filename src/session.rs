@@ -139,20 +139,21 @@ impl Session {
         let offered = Challenge::new(asked.flags & (NEGOTIATE_UNICODE | NEGOTIATE_NTLM), nonce);
         let mut challenge = negotiate.respond(
             wire::STATUS_MORE_PROCESSING,
-            message::session_setup(true, &offered.to_bytes())?,
+            message::session_setup_response(&offered.to_bytes())?,
         );
         challenge.session_id = self.id;
         challenge.write(&mut self.writer)?;
         let authenticate = self.expect(wire::SESSION_SETUP)?;
         let read = Authenticate::parse(message::session_token(&authenticate.body)?)
             .map_err(|error| protocol_error(error.message))?;
-        if admitted.is_some_and(|login| !crate::logon::admits(login, &nonce, &read)) {
+        if admitted.is_some_and(|login| !crate::logon::admits(login, nonce, &read)) {
             let refused = authenticate.respond(wire::STATUS_LOGON_FAILURE, Vec::new());
             refused.write(&mut self.writer)?;
             let failed = wire::STATUS_LOGON_FAILURE;
             return Err(crate::client::status_error("the client's logon", failed));
         }
-        let answer = authenticate.respond(wire::STATUS_SUCCESS, message::session_setup(true, &[])?);
+        let answer =
+            authenticate.respond(wire::STATUS_SUCCESS, message::session_setup_response(&[])?);
         answer.write(&mut self.writer)
     }
 
@@ -268,7 +269,8 @@ impl Session {
             self.written.touch(&name);
         }
         let id = FileId::of(self.next_handle);
-        self.next_handle += 1;
+        // One session never opens 2^64 files.
+        self.next_handle = self.next_handle.wrapping_add(1);
         let length = self.files.get(&name).map_or_default(Vec::len) as u64;
         self.handles.insert(
             id.0,
@@ -308,7 +310,9 @@ impl Session {
         if bytes.len() < end {
             bytes.resize(end, 0);
         }
-        bytes[start..end].copy_from_slice(&data);
+        if let Some(region) = bytes.get_mut(start..end) {
+            region.copy_from_slice(data);
+        }
         self.written.touch(&name);
         let count = wire::counted(data.len(), "a write")?;
         self.answer(
@@ -337,7 +341,7 @@ impl Session {
         } else {
             wire::STATUS_SUCCESS
         };
-        let body = message::read_response(&bytes[start..end])?;
+        let body = message::read_response(bytes.get(start..end).unwrap_or_default())?;
         self.answer(request, status, body)?;
         Ok(Some(Event::Read(name)))
     }

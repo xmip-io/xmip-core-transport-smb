@@ -73,6 +73,10 @@ pub const STATUS_END_OF_FILE: u32 = 0xC000_0011;
 /// One SMB2 message: the header fields a session cares about, and the
 /// body past the header.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "`message_id` is the header's own MessageId (MS-SMB2 2.2.1.2)"
+)]
 pub struct Message {
     pub command: u16,
     pub status: u32,
@@ -127,7 +131,8 @@ impl Message {
     /// says. Until 2026-12-09 that length was cut to fit, and the peer read
     /// another message's bytes as this one's.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let length = HEADER + self.body.len();
+        // A body past the address space is past the ceiling, and refused.
+        let length = HEADER.saturating_add(self.body.len());
         let said = u32::try_from(length)
             .ok()
             .filter(|_| length <= MAX_MESSAGE)
@@ -136,7 +141,7 @@ impl Message {
                     "an SMB2 message of {length} bytes, over the {MAX_MESSAGE} its length says"
                 ))
             })?;
-        let mut out = Vec::with_capacity(length + 4);
+        let mut out = Vec::with_capacity(length.saturating_add(4));
         out.u32_be(said).bytes(&SIGNATURE).u16_le(HEADER_SIZE);
         // The credit charge, then the status and the command.
         out.u16_le(0).u32_le(self.status).u16_le(self.command);
@@ -171,13 +176,19 @@ impl Message {
         let Some(length) = net::read::header::<4>(reader, "a message length")? else {
             return Ok(None);
         };
+        // Three bytes say at most MAX_MESSAGE; a message under its header
+        // is refused.
         let length = (u32::from_be_bytes(length) & 0x00FF_FFFF) as usize;
-        if !(HEADER..=MAX_MESSAGE).contains(&length) {
+        let Some(body_length) = length.checked_sub(HEADER) else {
             return Err(protocol_error(format!("an SMB2 message of {length} bytes")));
-        }
-        let mut raw = vec![0u8; length];
+        };
+        // The header on the stack, the body in its own buffer: nothing is
+        // copied out of one into the other.
+        let mut raw = [0u8; HEADER];
+        let mut body = vec![0u8; body_length];
         reader
             .read_exact(&mut raw)
+            .and_then(|()| reader.read_exact(&mut body))
             .map_err(|e| classify("reading a message", &e))?;
         let mut header = Cursor::new(&raw);
         if header.take(SIGNATURE.len())? != SIGNATURE {
@@ -201,7 +212,7 @@ impl Message {
             message_id,
             tree_id,
             session_id,
-            body: raw[HEADER..].to_vec(),
+            body,
         }))
     }
 
@@ -220,6 +231,11 @@ impl Message {
 ///
 /// # Errors
 /// Where `length` is over what `T` holds.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says only that the length did not fit, which the message says \
+              with the length"
+)]
 pub fn counted<T: TryFrom<usize>>(length: usize, what: &str) -> Result<T> {
     T::try_from(length).map_err(|_| {
         protocol_error(format!(
@@ -249,13 +265,19 @@ pub fn region(body: &[u8], offset: u16, length: u32) -> Result<&[u8]> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test indexes what it built: a panic there is the test's failure"
+)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
     fn a_request_and_its_response_read_back_over_a_wire() {
         let request = Message::request(CREATE, 7, b"body".to_vec());
-        let mut with_ids = request.clone();
+        let mut with_ids = request;
         with_ids.tree_id = 3;
         with_ids.session_id = 9;
         let mut wire = Vec::new();
@@ -278,14 +300,14 @@ mod tests {
         let body = b"..data..".to_vec();
         assert_eq!(region(&body, HEADER_SIZE + 2, 4).expect("region"), b"data");
         assert_eq!(region(&body, 0, 0).expect("none"), b"");
-        assert!(region(&body, 4, 4).is_err(), "inside the header");
-        assert!(region(&body, HEADER_SIZE, 99).is_err(), "past the end");
-        assert!(region(&body, HEADER_SIZE, u32::MAX).is_err(), "far past it");
+        assert_matches!(region(&body, 4, 4), Err(_), "inside the header");
+        assert_matches!(region(&body, HEADER_SIZE, 99), Err(_), "past the end");
+        assert_matches!(region(&body, HEADER_SIZE, u32::MAX), Err(_), "far past it");
         let mut bad = Message::request(READ, 1, Vec::new())
             .to_bytes()
             .expect("bytes");
         bad[4] = 0;
-        assert!(Message::read(&mut &bad[..]).is_err(), "no signature");
+        assert_matches!(Message::read(&mut &bad[..]), Err(_), "no signature");
     }
 
     /// Until 2026-12-09 a message over what its length says had that length
@@ -296,7 +318,7 @@ mod tests {
         let over = Message::request(WRITE, 1, vec![0; MAX_MESSAGE]);
         let refused = over.to_bytes().expect_err("over the three bytes");
         assert!(refused.message.contains("over the"), "{refused}");
-        assert!(over.write(&mut Vec::new()).is_err());
+        assert_matches!(over.write(&mut Vec::new()), Err(_));
         assert_eq!(counted::<u16>(7, "a name").expect("fits"), 7);
         let long = counted::<u16>(70_000, "a name").expect_err("over a u16");
         assert!(long.message.contains("a name of 70000 bytes"), "{long}");
