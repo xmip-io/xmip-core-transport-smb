@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use transport::Configured;
 use transport::Transport;
+use transport::loopback::ends;
 use xcore::latency::Rounds;
 use xmip_core_transport_smb::{SmbTransport, session};
 
@@ -28,22 +29,16 @@ fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
-/// The far end and the near end that sets up a session on it.
-#[expect(
-    clippy::expect_used,
-    reason = "a test's setting up: a bind that fails is the test's failure"
-)]
-fn ends() -> (SmbTransport, std::net::TcpListener, SmbTransport) {
-    let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(5));
-    let (listener, address) = far_end.bind().expect("binding");
-    let near = SmbTransport::new(address, session::SHARE).timing_out_after(secs(5));
-    (far_end, listener, near)
+/// An end at `server`'s share: the far end and the near end that sets up
+/// a session on it alike ([`ends`]).
+fn end(server: &str) -> SmbTransport {
+    SmbTransport::new(server, session::SHARE).timing_out_after(secs(5))
 }
 
 #[test]
 fn a_thousand_files_take_a_millisecond_each_at_most() {
     const SENDS: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends(end, SmbTransport::bind).expect("binding");
     let sender = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(WAKES);
         for n in 0..SENDS {
@@ -64,7 +59,7 @@ fn a_thousand_files_take_a_millisecond_each_at_most() {
 #[test]
 fn a_thousand_receives_take_a_millisecond_each_at_most() {
     const RECEIVES: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends(end, SmbTransport::bind).expect("binding");
     let receiver = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(WAKES);
         for _ in 0..RECEIVES {
