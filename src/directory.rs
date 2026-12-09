@@ -47,10 +47,16 @@ impl Written {
     /// Note `name` written now, a `FILETIME` (`codec::filetime`).
     pub fn touch(&mut self, name: &str) {
         let now = filetime::from_unix_nanos(SystemClock.unix_timestamp_nanos().max(0));
-        self.newest = u64::try_from(now)
+        let newest = u64::try_from(now)
             .unwrap_or(u64::MAX)
             .max(self.newest.saturating_add(1));
-        self.at.insert(name.to_string(), self.newest);
+        self.newest = newest;
+        // The name made owned only the first time it is written.
+        if let Some(at) = self.at.get_mut(name) {
+            *at = newest;
+        } else {
+            self.at.insert(name.to_owned(), newest);
+        }
     }
 
     /// Forget `name`, removed.
@@ -71,7 +77,7 @@ impl Written {
 /// Where `pattern` is longer than its length field says.
 pub fn request(id: FileId, pattern: &str) -> Result<Vec<u8>> {
     let name = codec::utf16::encode(pattern);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(name.len().saturating_add(32));
     out.u16_le(33)
         .byte(FILE_DIRECTORY_INFORMATION)
         .byte(0)
@@ -123,7 +129,7 @@ pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
             buffer.resize(buffer.len().next_multiple_of(8), 0);
         }
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(buffer.len().saturating_add(8));
     out.u16_le(9).u16_le(HEADER_SIZE + 8);
     out.u32_le(counted(buffer.len(), "a listing")?)
         .bytes(&buffer);

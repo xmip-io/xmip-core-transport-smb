@@ -55,7 +55,7 @@ impl FileId {
 /// A `NEGOTIATE` request offering the 2.0.2 dialect.
 #[must_use]
 pub fn negotiate_request() -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(30);
     out.u16_le(36).u16_le(1).u16_le(1).u16_le(0).u32_le(0);
     out.bytes(&[0; 16]).u16_le(0x0202);
     out
@@ -64,7 +64,7 @@ pub fn negotiate_request() -> Vec<u8> {
 /// A `NEGOTIATE` response naming the 2.0.2 dialect.
 #[must_use]
 pub fn negotiate_response() -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(38);
     out.u16_le(65).u16_le(1).u16_le(0x0202).bytes(&[0; 32]);
     out
 }
@@ -76,7 +76,7 @@ pub fn negotiate_response() -> Vec<u8> {
 /// Where `token` is longer than its length field says.
 pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
     let length: u16 = counted(token.len(), "a security token")?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(token.len().saturating_add(24));
     out.u16_le(25).byte(0).byte(0).u32_le(0).u32_le(0);
     out.u16_le(HEADER_SIZE + 24).u16_le(length).u64_le(0);
     out.bytes(token);
@@ -90,7 +90,7 @@ pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
 /// Where `token` is longer than its length field says.
 pub fn session_setup_response(token: &[u8]) -> Result<Vec<u8>> {
     let length: u16 = counted(token.len(), "a security token")?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(token.len().saturating_add(8));
     out.u16_le(9)
         .u16_le(0)
         .u16_le(HEADER_SIZE + 8)
@@ -118,7 +118,7 @@ pub fn session_token(body: &[u8]) -> Result<&[u8]> {
 /// Where `path` is longer than its length field says.
 pub fn tree_connect_request(path: &str) -> Result<Vec<u8>> {
     let name = codec::utf16::encode(path);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(name.len().saturating_add(8));
     out.u16_le(9).u16_le(0).u16_le(HEADER_SIZE + 8);
     out.u16_le(counted(name.len(), "a share's path")?)
         .bytes(&name);
@@ -143,7 +143,7 @@ pub fn tree_connect_path(body: &[u8]) -> Result<String> {
 /// A `TREE_CONNECT` response for a disk share.
 #[must_use]
 pub fn tree_connect_response() -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(12);
     out.u16_le(16).byte(1).byte(0).u32_le(0).u32_le(0x001F_01FF);
     out
 }
@@ -154,7 +154,7 @@ pub fn tree_connect_response() -> Vec<u8> {
 /// Where `name` is longer than its length field says.
 pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<u8>> {
     let encoded = codec::utf16::encode(name);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(encoded.len().saturating_add(56));
     out.u16_le(57).byte(0).byte(0).u32_le(2).u64_le(0).u64_le(0);
     // Access, attributes, sharing, then what to do and how.
     out.u32_le(0x001F_01FF).u32_le(0x0000_0080).u32_le(7);
@@ -183,7 +183,7 @@ pub fn create_fields(body: &[u8]) -> Result<(String, u32, u32)> {
 /// long.
 #[must_use]
 pub fn create_response(id: FileId, end_of_file: u64) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(80);
     out.u16_le(89).byte(0).byte(0).u32_le(1);
     // Created, accessed, written and changed.
     for _ in 0..4 {
@@ -214,7 +214,7 @@ pub fn created(body: &[u8]) -> Result<(FileId, u64)> {
 /// # Errors
 /// Where `data` is longer than its length field says.
 pub fn write_request(id: FileId, offset: u64, data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len().saturating_add(48));
     out.u16_le(49).u16_le(HEADER_SIZE + 48);
     out.u32_le(counted(data.len(), "a write")?).u64_le(offset);
     out.bytes(&id.0)
@@ -244,7 +244,7 @@ pub fn write_fields(body: &[u8]) -> Result<(FileId, u64, &[u8])> {
 /// A `WRITE` response reporting `count` bytes written.
 #[must_use]
 pub fn write_response(count: u32) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16);
     out.u16_le(17).u16_le(0).u32_le(count).u32_le(0).u32_le(0);
     out
 }
@@ -262,7 +262,7 @@ pub fn written(body: &[u8]) -> Result<u32> {
 /// A `READ` request for `length` bytes at `offset` of `id`.
 #[must_use]
 pub fn read_request(id: FileId, offset: u64, length: u32) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(48);
     out.u16_le(49).byte(0).byte(0).u32_le(length).u64_le(offset);
     out.bytes(&id.0)
         .u32_le(0)
@@ -289,7 +289,7 @@ pub fn read_fields(body: &[u8]) -> Result<(FileId, u64, u32)> {
 /// # Errors
 /// Where `data` is longer than its length field says.
 pub fn read_response(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(data.len().saturating_add(16));
     out.u16_le(17).byte(READ_DATA_OFFSET).byte(0);
     out.u32_le(counted(data.len(), "a read")?)
         .u32_le(0)
@@ -313,7 +313,7 @@ pub fn read_data(body: &[u8]) -> Result<Vec<u8>> {
 /// A `CLOSE` request for `id`.
 #[must_use]
 pub fn close_request(id: FileId) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(24);
     out.u16_le(24).u16_le(0).u32_le(0).bytes(&id.0);
     out
 }
@@ -331,7 +331,7 @@ pub fn close_id(body: &[u8]) -> Result<FileId> {
 /// A `CLOSE` response.
 #[must_use]
 pub fn close_response() -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(60);
     out.u16_le(60).bytes(&[0; 58]);
     out
 }
@@ -348,7 +348,7 @@ const RENAME: [u8; 2] = [1, 10];
 /// Where `target` is longer than its length field says.
 pub fn rename_request(id: FileId, target: &str, replace: bool) -> Result<Vec<u8>> {
     let name = codec::utf16::encode(target);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(name.len().saturating_add(52));
     out.u16_le(33).bytes(&RENAME);
     out.u32_le(counted(name.len().saturating_add(20), "a rename")?);
     out.u16_le(HEADER_SIZE + 32)
