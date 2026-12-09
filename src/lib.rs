@@ -453,13 +453,13 @@ mod tests {
 
     #[test]
     fn smb_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(SmbTransport::SETTINGS.problems(), Vec::<String>::new());
+        use xcore::settings::{Given, given};
+        SmbTransport::SETTINGS.assert_sound();
         let given = [
-            ("share".to_string(), Given::Text("inbox".to_string())),
-            ("domain".to_string(), Given::Text("PARTY".to_string())),
+            given("share", "inbox"),
+            given("domain", "PARTY"),
             ("leave_files".to_string(), Given::Boolean(true)),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+            given("timeout", "2s"),
         ];
         let built = SmbTransport::open("server:445", Applies::Receive, &given).expect("configured");
         assert_eq!(built.share, "inbox");
@@ -504,13 +504,12 @@ mod tests {
     #[test]
     fn each_message_is_written_under_its_own_name_on_the_share() {
         use transport::file_name::received_as;
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("share", session::SHARE),
-            text("name", "order-{message}.edi"),
+            given("share", session::SHARE),
+            given("name", "order-{message}.edi"),
         ];
         let location = format!("smb://{address}");
         let near = SmbTransport::open(&location, Applies::Send, &given)
@@ -760,18 +759,17 @@ mod tests {
     fn the_password_is_the_locations_secret_read_at_each_session_setup() {
         use transport::secured::Kept;
         use xcore::SecretKind::Password;
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let kept = Arc::new(Kept::default());
         let drawn = Kept::drawn();
         let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE)
             .admitting(transport::Login::new("orders", &drawn))
             .timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
         let given = [
-            text("share", session::SHARE),
-            text("user", "orders"),
-            text("timeout", "2s"),
+            given("share", session::SHARE),
+            given("user", "orders"),
+            given("timeout", "2s"),
         ];
         let near = SmbTransport::open(&format!("smb://{address}"), Applies::Send, &given)
             .expect("built")
