@@ -5,14 +5,14 @@
 
 use std::collections::BTreeMap;
 
+use codec::cursor::Cursor;
 use codec::filetime;
+use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
 use xcore::{Clock, SystemClock};
 
 use crate::message::FileId;
-use crate::wire::{
-    self, HEADER, get_u16, get_u32, get_u64, push_u16, push_u32, push_u64, wide_region,
-};
+use crate::wire::{self, HEADER_SIZE, counted, region};
 
 /// `FileDirectoryInformation`, the information class a listing asks for.
 const FILE_DIRECTORY_INFORMATION: u8 = 1;
@@ -37,7 +37,7 @@ pub type Listed = (String, Stamp);
 /// When each file on a far end's share was last written, as a `FILETIME`,
 /// each write after the one before it, so a file written again lists as
 /// changed however soon.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Written {
     at: BTreeMap<String, u64>,
     newest: u64,
@@ -66,20 +66,20 @@ impl Written {
 }
 
 /// A `QUERY_DIRECTORY` request over `id`, matching `pattern`.
-#[must_use]
-pub fn request(id: FileId, pattern: &str) -> Vec<u8> {
+///
+/// # Errors
+/// Where `pattern` is longer than its length field says.
+pub fn request(id: FileId, pattern: &str) -> Result<Vec<u8>> {
     let name = codec::utf16::encode(pattern);
     let mut out = Vec::new();
-    push_u16(&mut out, 33);
-    out.push(FILE_DIRECTORY_INFORMATION);
-    out.push(0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&id.0);
-    push_u16(&mut out, u16::try_from(HEADER + 32).unwrap_or(u16::MAX));
-    push_u16(&mut out, u16::try_from(name.len()).unwrap_or(u16::MAX));
-    push_u32(&mut out, 0x0001_0000);
-    out.extend_from_slice(&name);
-    out
+    out.u16_le(33)
+        .byte(FILE_DIRECTORY_INFORMATION)
+        .byte(0)
+        .u32_le(0);
+    out.bytes(&id.0).u16_le(HEADER_SIZE + 32);
+    out.u16_le(counted(name.len(), "a pattern")?);
+    out.u32_le(0x0001_0000).bytes(&name);
+    Ok(out)
 }
 
 /// The file id a query directory names.
@@ -87,70 +87,76 @@ pub fn request(id: FileId, pattern: &str) -> Vec<u8> {
 /// # Errors
 /// Where the request is cut short.
 pub fn id(body: &[u8]) -> Result<FileId> {
-    FileId::read(body, 8)
+    let mut fields = Cursor::new(body);
+    fields.skip(8)?;
+    FileId::take(&mut fields)
 }
 
 /// A `QUERY_DIRECTORY` response listing `files`, each a
 /// `FileDirectoryInformation` entry aligned to eight bytes.
-#[must_use]
-pub fn response(files: &[Listed]) -> Vec<u8> {
+///
+/// # Errors
+/// Where an entry or the listing is longer than its length field says.
+pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
     for (index, (name, stamp)) in files.iter().enumerate() {
         let start = buffer.len();
         let encoded = codec::utf16::encode(name);
         let aligned = (ENTRY + encoded.len()).next_multiple_of(8);
         let next = if index + 1 == files.len() { 0 } else { aligned };
-        push_u32(&mut buffer, u32::try_from(next).unwrap_or(0));
-        push_u32(&mut buffer, 0);
+        buffer.u32_le(counted(next, "a directory entry")?).u32_le(0);
         // Created, accessed, written and changed: written is what is kept.
         for time in [stamp.written; 4] {
-            push_u64(&mut buffer, time);
+            buffer.u64_le(time);
         }
-        push_u64(&mut buffer, stamp.length);
-        push_u64(&mut buffer, stamp.length);
-        push_u32(&mut buffer, 0x80);
-        push_u32(
-            &mut buffer,
-            u32::try_from(encoded.len()).unwrap_or(u32::MAX),
-        );
-        buffer.extend_from_slice(&encoded);
+        buffer
+            .u64_le(stamp.length)
+            .u64_le(stamp.length)
+            .u32_le(0x80);
+        buffer.u32_le(counted(encoded.len(), "a file name")?);
+        buffer.bytes(&encoded);
         if next != 0 {
             buffer.resize(start + aligned, 0);
         }
     }
     let mut out = Vec::new();
-    push_u16(&mut out, 9);
-    push_u16(&mut out, u16::try_from(HEADER + 8).unwrap_or(u16::MAX));
-    push_u32(&mut out, u32::try_from(buffer.len()).unwrap_or(u32::MAX));
-    out.extend_from_slice(&buffer);
-    out
+    out.u16_le(9).u16_le(HEADER_SIZE + 8);
+    out.u32_le(counted(buffer.len(), "a listing")?)
+        .bytes(&buffer);
+    Ok(out)
 }
 
-/// The files a query directory response lists, each with its stamp.
+/// The files a query directory response lists, each with its stamp; an
+/// entry the one before points past ends the listing.
 ///
 /// # Errors
-/// Where an entry runs past the buffer.
+/// Where the fixed part is cut short or an entry's name runs past the
+/// buffer.
 pub fn names(body: &[u8]) -> Result<Vec<Listed>> {
-    let buffer = wide_region(body, get_u16(body, 2), get_u32(body, 4))?;
+    let mut fields = Cursor::new(body);
+    fields.skip(2)?;
+    let (offset, length) = (fields.u16_le()?, fields.u32_le()?);
+    let mut entries = region(body, offset, length)?;
     let mut listed = Vec::new();
-    let mut at = 0;
-    while at + ENTRY <= buffer.len() {
-        let next = get_u32(buffer, at) as usize;
-        let name_len = get_u32(buffer, at + NAME_LENGTH) as usize;
-        let start = at + ENTRY;
-        let end = start
-            .checked_add(name_len)
-            .filter(|end| *end <= buffer.len())
-            .ok_or_else(|| protocol_error("a directory entry past the buffer"))?;
-        let stamp = Stamp {
-            length: get_u64(buffer, at + END_OF_FILE),
-            written: get_u64(buffer, at + LAST_WRITE),
-        };
-        listed.push((codec::utf16::decode_lossy(&buffer[start..end]), stamp));
-        if next == 0 {
-            break;
+    while entries.len() >= ENTRY {
+        let mut entry = Cursor::new(entries);
+        let next = entry.u32_le()?;
+        entry.skip(LAST_WRITE - 4)?;
+        let written = entry.u64_le()?;
+        entry.skip(END_OF_FILE - LAST_WRITE - 8)?;
+        let length = entry.u64_le()?;
+        entry.skip(NAME_LENGTH - END_OF_FILE - 8)?;
+        let name_length = usize::try_from(entry.u32_le()?).unwrap_or(usize::MAX);
+        let name = (entry.take(name_length))
+            .map_err(|_| protocol_error("a directory entry past the buffer"))?;
+        listed.push((codec::utf16::decode_lossy(name), Stamp { length, written }));
+        let rest = usize::try_from(next)
+            .ok()
+            .and_then(|next| entries.get(next..));
+        match rest {
+            Some(rest) if next != 0 => entries = rest,
+            _ => break,
         }
-        at += next;
     }
     Ok(listed)
 }
@@ -177,19 +183,41 @@ mod tests {
     #[test]
     fn a_directory_listing_carries_its_names_and_stamps_and_a_status_names_itself() {
         let handle = FileId::of(1);
-        assert_eq!(id(&request(handle, "*")).expect("id"), handle);
+        assert_eq!(
+            id(&request(handle, "*").expect("request")).expect("id"),
+            handle
+        );
         let stamp = |length, written| Stamp { length, written };
         let listing = vec![
             ("a.edi".to_string(), stamp(5, 7)),
             ("b.bin".to_string(), stamp(0, 9)),
         ];
-        let response = response(&listing);
+        let response = response(&listing).expect("response");
         assert_eq!(names(&response).expect("names"), listing);
         assert_eq!(
-            names(&super::response(&[])).expect("empty"),
+            names(&super::response(&[]).expect("empty")).expect("empty"),
             [] as [(String, Stamp); 0]
         );
         assert_eq!(status_name(wire::STATUS_BAD_NETWORK_NAME), "no such share");
+    }
+
+    /// An entry whose name runs past the buffer is refused; one the entry
+    /// before points past ends the listing, as it did before 2026-12-09.
+    #[test]
+    fn an_entry_past_the_buffer_is_refused_and_a_next_past_it_ends_the_listing() {
+        let stamp = Stamp {
+            length: 1,
+            written: 2,
+        };
+        let two = [("a".to_string(), stamp), ("b".to_string(), stamp)];
+        let mut response = response(&two).expect("response");
+        // The first entry's next, at eight past the fixed part, far off.
+        response[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(names(&response).expect("one"), [two[0].clone()]);
+        // The first entry's name length, at sixty past its start.
+        response[68..72].copy_from_slice(&999_u32.to_le_bytes());
+        assert!(names(&response).is_err(), "a name past the buffer");
+        assert!(names(&[9, 0]).is_err(), "no fixed part");
     }
 
     #[test]

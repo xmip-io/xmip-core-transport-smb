@@ -107,7 +107,7 @@ use xcore::settings::{Read, Settings};
 const LOOPBACK_FILE: &str = "probe.bin";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SmbTransport {
     server: String,
     share: String,
@@ -784,7 +784,7 @@ mod tests {
         kept.set("partner-x.smb", Password, &format!("{drawn}-wrong"));
         let sending = near.clone();
         let sender = std::thread::spawn(move || sending.send("1.edi", b"x").err());
-        let refused = far_end.accept_one(&listener).err().expect("refused");
+        let refused = far_end.accept_one(&listener).expect_err("refused");
         assert!(refused.message.contains("the logon failed"), "{refused}");
         let wrong = sender.join().expect("thread").expect("refused");
         assert!(
@@ -803,10 +803,7 @@ mod tests {
 
         let guest = SmbTransport::new(address, session::SHARE).timing_out_after(secs(2));
         let sender = std::thread::spawn(move || guest.send("1.edi", b"x").err());
-        let refused = far_end
-            .accept_one(&listener)
-            .err()
-            .expect("a guest refused");
+        let refused = far_end.accept_one(&listener).expect_err("a guest refused");
         assert!(refused.message.contains("the logon failed"), "{refused}");
         sender.join().expect("thread").expect("refused");
 
@@ -891,7 +888,7 @@ mod tests {
                 .receive();
             (wrong, missing)
         });
-        let refused = far_end.accept_one(&listener).err().expect("bad share");
+        let refused = far_end.accept_one(&listener).expect_err("bad share");
         assert!(refused.message.contains("nosuch"), "{refused}");
         let mut session = far_end.accept_one(&listener).expect("empty share");
         while session.next_event().expect("event").is_some() {}

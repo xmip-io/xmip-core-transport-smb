@@ -6,15 +6,23 @@
 //! signature field left zero a server that does not require signing takes
 //! the message, and the HMAC-SHA256 a server that does is the identity
 //! capability's (ADR-0044). Nothing here knows a command's body.
+//!
+//! Fields are written with codec's writer and read off codec's cursor, a
+//! field past the end refused, never read as zero (since 2026-12-09).
 
 use std::io::{Read, Write};
 
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
 use transport::error::{Result, classify, protocol_error};
 
 /// The four bytes that open every SMB2 message.
 pub const SIGNATURE: [u8; 4] = [0xFE, b'S', b'M', b'B'];
-/// The fixed size of the synchronous header.
-pub const HEADER: usize = 64;
+/// The fixed size of the synchronous header: its `StructureSize`, and
+/// where every offset a body names counts from.
+pub const HEADER_SIZE: u16 = 64;
+/// [`HEADER_SIZE`] as a length.
+pub const HEADER: usize = HEADER_SIZE as usize;
 /// `SMB2_FLAGS_SERVER_TO_REDIR`: this message is a response.
 const FLAGS_RESPONSE: u32 = 0x0000_0001;
 /// The largest message the direct-TCP transport's three-byte length can
@@ -113,33 +121,42 @@ impl Message {
 
     /// The bytes of this message: the four-byte direct-TCP length, the
     /// header, the body.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut header = vec![0u8; HEADER];
-        header[0..4].copy_from_slice(&SIGNATURE);
-        put_u16(&mut header, 4, u16::try_from(HEADER).unwrap_or(u16::MAX));
-        put_u32(&mut header, 8, self.status);
-        put_u16(&mut header, 12, self.command);
-        put_u16(&mut header, 14, 1);
-        put_u32(&mut header, 16, self.flags);
-        put_u64(&mut header, 24, self.message_id);
-        put_u32(&mut header, 36, self.tree_id);
-        put_u64(&mut header, 40, self.session_id);
-        let length = header.len() + self.body.len();
+    ///
+    /// # Errors
+    /// Where the message is over [`MAX_MESSAGE`], more than the length
+    /// says. Until 2026-12-09 that length was cut to fit, and the peer read
+    /// another message's bytes as this one's.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let length = HEADER + self.body.len();
+        let said = u32::try_from(length)
+            .ok()
+            .filter(|_| length <= MAX_MESSAGE)
+            .ok_or_else(|| {
+                protocol_error(format!(
+                    "an SMB2 message of {length} bytes, over the {MAX_MESSAGE} its length says"
+                ))
+            })?;
         let mut out = Vec::with_capacity(length + 4);
-        out.extend_from_slice(&u32::try_from(length).unwrap_or(u32::MAX).to_be_bytes());
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&self.body);
-        out
+        out.u32_be(said).bytes(&SIGNATURE).u16_le(HEADER_SIZE);
+        // The credit charge, then the status and the command.
+        out.u16_le(0).u32_le(self.status).u16_le(self.command);
+        // One credit asked for, the flags, no next command.
+        out.u16_le(1).u32_le(self.flags).u32_le(0);
+        // The message id, the reserved process id, the tree and session.
+        out.u64_le(self.message_id).u32_le(0).u32_le(self.tree_id);
+        out.u64_le(self.session_id)
+            .bytes(&[0; 16])
+            .bytes(&self.body);
+        Ok(out)
     }
 
     /// Write this message and flush.
     ///
     /// # Errors
-    /// Where the connection broke.
+    /// Where the message is over [`MAX_MESSAGE`], or the connection broke.
     pub fn write(&self, writer: &mut impl Write) -> Result<()> {
         writer
-            .write_all(&self.to_bytes())
+            .write_all(&self.to_bytes()?)
             .and_then(|()| writer.flush())
             .map_err(|e| classify("writing a message", &e))
     }
@@ -162,16 +179,28 @@ impl Message {
         reader
             .read_exact(&mut raw)
             .map_err(|e| classify("reading a message", &e))?;
-        if raw[0..4] != SIGNATURE {
+        let mut header = Cursor::new(&raw);
+        if header.take(SIGNATURE.len())? != SIGNATURE {
             return Err(protocol_error("a message without the SMB2 signature"));
         }
+        // The structure size and the credit charge.
+        header.skip(4)?;
+        let (status, command) = (header.u32_le()?, header.u16_le()?);
+        // The credits granted, then the flags and the next command.
+        header.skip(2)?;
+        let flags = header.u32_le()?;
+        header.skip(4)?;
+        let message_id = header.u64_le()?;
+        // The reserved process id.
+        header.skip(4)?;
+        let (tree_id, session_id) = (header.u32_le()?, header.u64_le()?);
         Ok(Some(Self {
-            command: u16::from_le_bytes([raw[12], raw[13]]),
-            status: get_u32(&raw, 8),
-            flags: get_u32(&raw, 16),
-            message_id: get_u64(&raw, 24),
-            tree_id: get_u32(&raw, 36),
-            session_id: get_u64(&raw, 40),
+            command,
+            status,
+            flags,
+            message_id,
+            tree_id,
+            session_id,
             body: raw[HEADER..].to_vec(),
         }))
     }
@@ -185,88 +214,37 @@ impl Message {
     }
 }
 
-/// Append a little-endian u16.
-pub fn push_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-/// Append a little-endian u32.
-pub fn push_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-/// Append a little-endian u64.
-pub fn push_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-/// Write a little-endian u16 at `at`.
-fn put_u16(out: &mut [u8], at: usize, value: u16) {
-    out[at..at + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-/// Write a little-endian u32 at `at`.
-pub fn put_u32(out: &mut [u8], at: usize, value: u32) {
-    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-/// Write a little-endian u64 at `at`.
-fn put_u64(out: &mut [u8], at: usize, value: u64) {
-    out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-/// A little-endian u16 at `at`, zero past the end.
-#[must_use]
-pub fn get_u16(bytes: &[u8], at: usize) -> u16 {
-    bytes
-        .get(at..at + 2)
-        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
-}
-
-/// A little-endian u32 at `at`, zero past the end.
-#[must_use]
-pub fn get_u32(bytes: &[u8], at: usize) -> u32 {
-    bytes
-        .get(at..at + 4)
-        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-/// A little-endian u64 at `at`, zero past the end.
-#[must_use]
-pub fn get_u64(bytes: &[u8], at: usize) -> u64 {
-    bytes.get(at..at + 8).map_or(0, |b| {
-        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+/// `length` as the field of `T` that says it — a `u16` or `u32` length or
+/// offset — refused where it does not fit: never cut to the field's
+/// largest, which says less than follows.
+///
+/// # Errors
+/// Where `length` is over what `T` holds.
+pub fn counted<T: TryFrom<usize>>(length: usize, what: &str) -> Result<T> {
+    T::try_from(length).map_err(|_| {
+        protocol_error(format!(
+            "{what} of {length} bytes, longer than its length field says"
+        ))
     })
 }
 
-/// A security buffer or a name a request carries out of line: the bytes
-/// at `offset` from the header for `length`, none where either is zero.
+/// A security buffer, a name or data a message carries out of line: the
+/// bytes at `offset` from the header for `length`, none where either is
+/// zero.
 ///
 /// # Errors
-/// Where the region runs past the message.
-pub fn region(body: &[u8], offset: u16, length: u16) -> Result<&[u8]> {
+/// Where the region lies inside the header or runs past the message.
+pub fn region(body: &[u8], offset: u16, length: u32) -> Result<&[u8]> {
     if offset == 0 || length == 0 {
         return Ok(&[]);
     }
-    let start = (offset as usize).checked_sub(HEADER);
-    let start = start.ok_or_else(|| protocol_error("an offset inside the header"))?;
-    body.get(start..start + length as usize)
-        .ok_or_else(|| protocol_error("a region past the end of the message"))
-}
-
-/// Like [`region`], but for a length that a `u32` field carries — a read
-/// or write buffer larger than sixty-five kibibytes.
-///
-/// # Errors
-/// Where the region runs past the message.
-pub fn wide_region(body: &[u8], offset: u16, length: u32) -> Result<&[u8]> {
-    if offset == 0 || length == 0 {
-        return Ok(&[]);
-    }
-    let start = (offset as usize)
+    let start = usize::from(offset)
         .checked_sub(HEADER)
         .ok_or_else(|| protocol_error("an offset inside the header"))?;
-    body.get(start..start + length as usize)
+    usize::try_from(length)
+        .ok()
+        .and_then(|length| start.checked_add(length))
+        .and_then(|end| body.get(start..end))
         .ok_or_else(|| protocol_error("a region past the end of the message"))
 }
 
@@ -298,18 +276,29 @@ mod tests {
     #[test]
     fn regions_and_a_bad_signature_are_handled() {
         let body = b"..data..".to_vec();
-        assert_eq!(
-            region(&body, u16::try_from(HEADER).unwrap_or(0) + 2, 4).expect("region"),
-            b"data"
-        );
+        assert_eq!(region(&body, HEADER_SIZE + 2, 4).expect("region"), b"data");
         assert_eq!(region(&body, 0, 0).expect("none"), b"");
         assert!(region(&body, 4, 4).is_err(), "inside the header");
-        assert!(
-            region(&body, u16::try_from(HEADER).unwrap_or(0), 99).is_err(),
-            "past the end"
-        );
-        let mut bad = Message::request(READ, 1, Vec::new()).to_bytes();
+        assert!(region(&body, HEADER_SIZE, 99).is_err(), "past the end");
+        assert!(region(&body, HEADER_SIZE, u32::MAX).is_err(), "far past it");
+        let mut bad = Message::request(READ, 1, Vec::new())
+            .to_bytes()
+            .expect("bytes");
         bad[4] = 0;
         assert!(Message::read(&mut &bad[..]).is_err(), "no signature");
+    }
+
+    /// Until 2026-12-09 a message over what its length says had that length
+    /// cut to fit; it is refused, and a length that overflows its field is
+    /// too.
+    #[test]
+    fn a_message_over_its_length_and_a_length_over_its_field_are_refused() {
+        let over = Message::request(WRITE, 1, vec![0; MAX_MESSAGE]);
+        let refused = over.to_bytes().expect_err("over the three bytes");
+        assert!(refused.message.contains("over the"), "{refused}");
+        assert!(over.write(&mut Vec::new()).is_err());
+        assert_eq!(counted::<u16>(7, "a name").expect("fits"), 7);
+        let long = counted::<u16>(70_000, "a name").expect_err("over a u16");
+        assert!(long.message.contains("a name of 70000 bytes"), "{long}");
     }
 }

@@ -25,7 +25,7 @@ use crate::message::FileId;
 
 /// A set-up session on one share, kept by the pool and shared with the
 /// arrivals of the receive that listed on it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Client>>);
 
 impl Connection {
@@ -126,6 +126,10 @@ impl Drop for ShareFile {
     /// A body let go before its end closes the file it opened.
     fn drop(&mut self) {
         if let Some((id, _)) = self.open.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a drop never fails; a file the close leaves open goes with the session"
+            )]
             let _ = self.connection.client().close(id);
         }
     }

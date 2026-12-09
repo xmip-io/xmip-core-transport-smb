@@ -73,6 +73,11 @@ impl Placing for Beside<'_, '_, '_> {
     }
 
     fn discard(&mut self, written: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send already failed and says so; a file the remove leaves stays \
+                      under the mark, open problem 299"
+        )]
         let _ = self.client.remove(written);
     }
 }

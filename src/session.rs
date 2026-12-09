@@ -58,12 +58,15 @@ pub enum Event {
 
 /// One open file: its name, whether it has been written, and whether it
 /// is to be removed when it closes.
+#[derive(Debug)]
 struct Open {
     name: String,
     written: bool,
     delete_on_close: bool,
 }
 
+/// One client's connection to the share kept in memory.
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -136,7 +139,7 @@ impl Session {
         let offered = Challenge::new(asked.flags & (NEGOTIATE_UNICODE | NEGOTIATE_NTLM), nonce);
         let mut challenge = negotiate.respond(
             wire::STATUS_MORE_PROCESSING,
-            message::session_setup(true, &offered.to_bytes()),
+            message::session_setup(true, &offered.to_bytes())?,
         );
         challenge.session_id = self.id;
         challenge.write(&mut self.writer)?;
@@ -149,7 +152,7 @@ impl Session {
             let failed = wire::STATUS_LOGON_FAILURE;
             return Err(crate::client::status_error("the client's logon", failed));
         }
-        let answer = authenticate.respond(wire::STATUS_SUCCESS, message::session_setup(true, &[]));
+        let answer = authenticate.respond(wire::STATUS_SUCCESS, message::session_setup(true, &[])?);
         answer.write(&mut self.writer)
     }
 
@@ -266,7 +269,7 @@ impl Session {
         }
         let id = FileId::of(self.next_handle);
         self.next_handle += 1;
-        let length = self.files.get(&name).map_or(0, Vec::len) as u64;
+        let length = self.files.get(&name).map_or_default(Vec::len) as u64;
         self.handles.insert(
             id.0,
             Open {
@@ -296,13 +299,18 @@ impl Session {
         open.written = true;
         let name = open.name.clone();
         let bytes = self.files.entry(name.clone()).or_default();
+        // A write past what is held in memory ends the session: until
+        // 2026-12-09 an offset near the end of the address space panicked.
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if bytes.len() < start + data.len() {
-            bytes.resize(start + data.len(), 0);
+        let end = (start.checked_add(data.len()))
+            .filter(|end| *end <= net::MAX_BODY)
+            .ok_or_else(|| protocol_error(format!("a write at {offset}, past the share")))?;
+        if bytes.len() < end {
+            bytes.resize(end, 0);
         }
-        bytes[start..start + data.len()].copy_from_slice(&data);
+        bytes[start..end].copy_from_slice(&data);
         self.written.touch(&name);
-        let count = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        let count = wire::counted(data.len(), "a write")?;
         self.answer(
             request,
             wire::STATUS_SUCCESS,
@@ -318,24 +326,19 @@ impl Session {
             return Ok(None);
         };
         let name = open.name.clone();
-        let bytes = self.files.get(&name).cloned().unwrap_or_default();
+        // Borrowed: until 2026-12-09 every read cloned the whole file.
+        let bytes = self.files.get(&name).map_or_default(Vec::as_slice);
         let start = usize::try_from(offset)
             .unwrap_or(usize::MAX)
             .min(bytes.len());
-        if start == bytes.len() {
-            self.answer(
-                request,
-                wire::STATUS_END_OF_FILE,
-                message::read_response(&[]),
-            )?;
-            return Ok(Some(Event::Read(name)));
-        }
         let end = start.saturating_add(length as usize).min(bytes.len());
-        self.answer(
-            request,
-            wire::STATUS_SUCCESS,
-            message::read_response(&bytes[start..end]),
-        )?;
+        let status = if start == bytes.len() {
+            wire::STATUS_END_OF_FILE
+        } else {
+            wire::STATUS_SUCCESS
+        };
+        let body = message::read_response(&bytes[start..end])?;
+        self.answer(request, status, body)?;
         Ok(Some(Event::Read(name)))
     }
 
@@ -350,7 +353,7 @@ impl Session {
         if listed.is_empty() {
             self.answer(request, wire::STATUS_NO_MORE_FILES, Vec::new())?;
         } else {
-            let body = directory::response(&listed);
+            let body = directory::response(&listed)?;
             self.answer(request, wire::STATUS_SUCCESS, body)?;
         }
         Ok(Some(Event::Listed))
