@@ -38,8 +38,6 @@ pub const SHARE: &str = "xmip";
 /// What the client did, as [`Session::next_event`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// The client connected the tree at this share.
-    TreeConnected(String),
     /// The client created this name.
     Created(String),
     /// The client wrote this many bytes to this name.

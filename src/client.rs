@@ -297,16 +297,6 @@ impl Client {
         self.let_go.push(id);
     }
 
-    /// Log off and hang up.
-    ///
-    /// # Errors
-    /// Where the server had already gone.
-    pub fn logoff(mut self) -> Result<()> {
-        let mut request = Message::request(wire::LOGOFF, self.take_id(), vec![4, 0, 0, 0]);
-        request.session_id = self.session_id;
-        request.write(&mut self.writer)
-    }
-
     fn take_id(&mut self) -> u64 {
         let id = self.next_message_id;
         // One session never sends 2^64 messages.
