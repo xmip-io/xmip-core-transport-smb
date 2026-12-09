@@ -265,10 +265,6 @@ pub fn region(body: &[u8], offset: u16, length: u32) -> Result<&[u8]> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test indexes what it built: a panic there is the test's failure"
-)]
 mod tests {
     use std::assert_matches;
 

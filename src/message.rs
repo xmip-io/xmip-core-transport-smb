@@ -392,10 +392,6 @@ pub fn set_info_response() -> Vec<u8> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test indexes what it built: a panic there is the test's failure"
-)]
 mod tests {
     use std::assert_matches;
 

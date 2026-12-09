@@ -179,10 +179,6 @@ pub fn status_name(status: u32) -> &'static str {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test indexes what it built: a panic there is the test's failure"
-)]
 mod tests {
     use std::assert_matches;
 

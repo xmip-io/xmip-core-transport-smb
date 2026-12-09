@@ -83,10 +83,6 @@ impl Placing for Beside<'_, '_, '_> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test indexes what it built: a panic there is the test's failure"
-)]
 mod tests {
     use std::assert_matches;
     use std::collections::BTreeMap;
