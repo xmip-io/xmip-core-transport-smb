@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 use codec::cursor::Cursor;
 use codec::filetime;
 use codec::writer::ByteWriter;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 use xcore::{Clock, SystemClock};
 
 use crate::message::FileId;
-use crate::wire::{self, HEADER_SIZE, counted, region};
+use crate::wire::{self, HEADER_SIZE, region};
 
 /// `FileDirectoryInformation`, the information class a listing asks for.
 const FILE_DIRECTORY_INFORMATION: u8 = 1;
@@ -83,7 +83,7 @@ pub fn request(id: FileId, pattern: &str) -> Result<Vec<u8>> {
         .byte(0)
         .u32_le(0);
     out.bytes(&id.0).u16_le(HEADER_SIZE + 32);
-    out.u16_le(counted(name.len(), "a pattern")?);
+    out.u16_le(fitting(name.len(), "a pattern over its two-byte length")?);
     out.u32_le(0x0001_0000).bytes(&name);
     Ok(out)
 }
@@ -112,7 +112,12 @@ pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
             .and_then(|length| length.checked_next_multiple_of(8))
             .ok_or_else(|| protocol_error("a directory entry past the address space"))?;
         let next = if entries.peek().is_some() { aligned } else { 0 };
-        buffer.u32_le(counted(next, "a directory entry")?).u32_le(0);
+        buffer
+            .u32_le(fitting(
+                next,
+                "a directory entry over its four-byte offset",
+            )?)
+            .u32_le(0);
         // Created, accessed, written and changed: written is what is kept.
         for time in [stamp.written; 4] {
             buffer.u64_le(time);
@@ -121,7 +126,10 @@ pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
             .u64_le(stamp.length)
             .u64_le(stamp.length)
             .u32_le(0x80);
-        buffer.u32_le(counted(encoded.len(), "a file name")?);
+        buffer.u32_le(fitting(
+            encoded.len(),
+            "a file name over its four-byte length",
+        )?);
         buffer.bytes(&encoded);
         if next != 0 {
             // Every entry starts aligned, so zeros to the next eight are
@@ -131,8 +139,11 @@ pub fn response(files: &[Listed]) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(buffer.len().saturating_add(8));
     out.u16_le(9).u16_le(HEADER_SIZE + 8);
-    out.u32_le(counted(buffer.len(), "a listing")?)
-        .bytes(&buffer);
+    out.u32_le(fitting(
+        buffer.len(),
+        "a listing over its four-byte length",
+    )?)
+    .bytes(&buffer);
     Ok(out)
 }
 

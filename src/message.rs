@@ -9,13 +9,13 @@
 //!
 //! A body is written with codec's writer and read off codec's cursor: a
 //! field past the end is refused, and a length its field cannot say is
-//! refused rather than cut to fit ([`counted`]; since 2026-12-09).
+//! refused rather than cut to fit ([`fitting`]; since 2026-12-09).
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 
-use crate::wire::{HEADER_SIZE, counted, region};
+use crate::wire::{HEADER_SIZE, region};
 
 /// `FILE_OPEN`: open an existing file.
 pub const FILE_OPEN: u32 = 1;
@@ -75,7 +75,7 @@ pub fn negotiate_response() -> Vec<u8> {
 /// # Errors
 /// Where `token` is longer than its length field says.
 pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
-    let length: u16 = counted(token.len(), "a security token")?;
+    let length: u16 = fitting(token.len(), "a security token over its two-byte length")?;
     let mut out = Vec::with_capacity(token.len().saturating_add(24));
     out.u16_le(25).byte(0).byte(0).u32_le(0).u32_le(0);
     out.u16_le(HEADER_SIZE + 24).u16_le(length).u64_le(0);
@@ -89,7 +89,7 @@ pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
 /// # Errors
 /// Where `token` is longer than its length field says.
 pub fn session_setup_response(token: &[u8]) -> Result<Vec<u8>> {
-    let length: u16 = counted(token.len(), "a security token")?;
+    let length: u16 = fitting(token.len(), "a security token over its two-byte length")?;
     let mut out = Vec::with_capacity(token.len().saturating_add(8));
     out.u16_le(9)
         .u16_le(0)
@@ -120,8 +120,11 @@ pub fn tree_connect_request(path: &str) -> Result<Vec<u8>> {
     let name = codec::utf16::encode(path);
     let mut out = Vec::with_capacity(name.len().saturating_add(8));
     out.u16_le(9).u16_le(0).u16_le(HEADER_SIZE + 8);
-    out.u16_le(counted(name.len(), "a share's path")?)
-        .bytes(&name);
+    out.u16_le(fitting(
+        name.len(),
+        "a share's path over its two-byte length",
+    )?)
+    .bytes(&name);
     Ok(out)
 }
 
@@ -161,7 +164,10 @@ pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<
     out.u32_le(disposition)
         .u32_le(options)
         .u16_le(HEADER_SIZE + 56);
-    out.u16_le(counted(encoded.len(), "a file name")?);
+    out.u16_le(fitting(
+        encoded.len(),
+        "a file name over its two-byte length",
+    )?);
     out.u32_le(0).u32_le(0).bytes(&encoded);
     Ok(out)
 }
@@ -216,7 +222,8 @@ pub fn created(body: &[u8]) -> Result<(FileId, u64)> {
 pub fn write_request(id: FileId, offset: u64, data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len().saturating_add(48));
     out.u16_le(49).u16_le(HEADER_SIZE + 48);
-    out.u32_le(counted(data.len(), "a write")?).u64_le(offset);
+    out.u32_le(fitting(data.len(), "a write over its four-byte length")?)
+        .u64_le(offset);
     out.bytes(&id.0)
         .u32_le(0)
         .u32_le(0)
@@ -291,7 +298,7 @@ pub fn read_fields(body: &[u8]) -> Result<(FileId, u64, u32)> {
 pub fn read_response(data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len().saturating_add(16));
     out.u16_le(17).byte(READ_DATA_OFFSET).byte(0);
-    out.u32_le(counted(data.len(), "a read")?)
+    out.u32_le(fitting(data.len(), "a read over its four-byte length")?)
         .u32_le(0)
         .u32_le(0);
     out.bytes(data);
@@ -350,14 +357,16 @@ pub fn rename_request(id: FileId, target: &str, replace: bool) -> Result<Vec<u8>
     let name = codec::utf16::encode(target);
     let mut out = Vec::with_capacity(name.len().saturating_add(52));
     out.u16_le(33).bytes(&RENAME);
-    out.u32_le(counted(name.len().saturating_add(20), "a rename")?);
+    let information = name.len().saturating_add(20);
+    out.u32_le(fitting(information, "a rename over its four-byte length")?);
     out.u16_le(HEADER_SIZE + 32)
         .u16_le(0)
         .u32_le(0)
         .bytes(&id.0);
     // ReplaceIfExists, seven reserved bytes and no root directory.
     out.byte(u8::from(replace)).bytes(&[0; 15]);
-    out.u32_le(counted(name.len(), "a new name")?).bytes(&name);
+    out.u32_le(fitting(name.len(), "a new name over its four-byte length")?)
+        .bytes(&name);
     Ok(out)
 }
 
@@ -470,7 +479,9 @@ mod tests {
         let long = "x".repeat(40_000);
         let refused = create_request(&long, FILE_CREATE, 0).expect_err("over a u16");
         assert!(
-            refused.message.contains("a file name of 80000 bytes"),
+            refused
+                .message
+                .contains("a file name over its two-byte length: 80000"),
             "{refused}"
         );
         assert_matches!(tree_connect_request(&long), Err(_));

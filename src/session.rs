@@ -19,7 +19,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use transport::Login;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, fitting, protocol_error};
 use transport::socket;
 use transport::taken::Taken;
 
@@ -312,7 +312,7 @@ impl Session {
             region.copy_from_slice(data);
         }
         self.written.touch(&name);
-        let count = wire::counted(data.len(), "a write")?;
+        let count = fitting(data.len(), "a write over its four-byte count")?;
         self.answer(
             request,
             wire::STATUS_SUCCESS,

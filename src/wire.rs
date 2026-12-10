@@ -225,25 +225,6 @@ impl Message {
     }
 }
 
-/// `length` as the field of `T` that says it — a `u16` or `u32` length or
-/// offset — refused where it does not fit: never cut to the field's
-/// largest, which says less than follows.
-///
-/// # Errors
-/// Where `length` is over what `T` holds.
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says only that the length did not fit, which the message says \
-              with the length"
-)]
-pub fn counted<T: TryFrom<usize>>(length: usize, what: &str) -> Result<T> {
-    T::try_from(length).map_err(|_| {
-        protocol_error(format!(
-            "{what} of {length} bytes, longer than its length field says"
-        ))
-    })
-}
-
 /// A security buffer, a name or data a message carries out of line: the
 /// bytes at `offset` from the header for `length`, none where either is
 /// zero.
@@ -307,16 +288,13 @@ mod tests {
     }
 
     /// Until 2026-12-09 a message over what its length says had that length
-    /// cut to fit; it is refused, and a length that overflows its field is
-    /// too.
+    /// cut to fit; it is refused. A length that overflows its field is
+    /// refused where the field is written (`message`'s tests).
     #[test]
-    fn a_message_over_its_length_and_a_length_over_its_field_are_refused() {
+    fn a_message_over_its_length_is_refused() {
         let over = Message::request(WRITE, 1, vec![0; MAX_MESSAGE]);
         let refused = over.to_bytes().expect_err("over the three bytes");
         assert!(refused.message.contains("over the"), "{refused}");
         assert_matches!(over.write(&mut Vec::new()), Err(_));
-        assert_eq!(counted::<u16>(7, "a name").expect("fits"), 7);
-        let long = counted::<u16>(70_000, "a name").expect_err("over a u16");
-        assert!(long.message.contains("a name of 70000 bytes"), "{long}");
     }
 }
