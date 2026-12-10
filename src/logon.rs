@@ -22,13 +22,13 @@ use transport::Login;
 /// is the one `expected`'s password makes, compared in constant time. An
 /// `NTLMv1` response, or none, is no logon.
 #[must_use]
-pub fn admits(expected: &Login, challenge: &[u8; 8], read: &Authenticate) -> bool {
+pub fn admits(expected: &Login, challenge: [u8; 8], read: &Authenticate) -> bool {
     let Ok((offered, blob)) = read.ntlmv2() else {
         return false;
     };
     let key = response_key(&nt_hash(&expected.password), &read.user, &read.domain);
     let named = read.user.eq_ignore_ascii_case(&expected.user);
-    let proven = codec::constant_time::equal(&proof(&key, challenge, blob), offered);
+    let proven = codec::constant_time::equal(&proof(&key, &challenge, blob), offered);
     named & proven
 }
 
@@ -46,20 +46,20 @@ mod tests {
         };
         let right = made("orders", "pencil");
         assert!(
-            admits(&expected, &[7; 8], &right),
+            admits(&expected, [7; 8], &right),
             "the user as Windows compares it"
         );
-        assert!(!admits(&expected, &[8; 8], &right), "another challenge");
+        assert!(!admits(&expected, [8; 8], &right), "another challenge");
         assert!(
-            !admits(&expected, &[7; 8], &made("orders", "pen")),
+            !admits(&expected, [7; 8], &made("orders", "pen")),
             "another password"
         );
         let other = Login::new("invoices", "pencil");
-        assert!(!admits(&other, &[7; 8], &right), "another user");
+        assert!(!admits(&other, [7; 8], &right), "another user");
         let guest = Authenticate {
             user: "orders".to_string(),
             ..Authenticate::default()
         };
-        assert!(!admits(&expected, &[7; 8], &guest), "a guest");
+        assert!(!admits(&expected, [7; 8], &guest), "a guest");
     }
 }

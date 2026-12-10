@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Exchange, Step, socket};
+use transport::{Exchange, Said, Step, socket};
 
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
 use ntlm::{Authenticate, Challenge, Negotiate};
@@ -28,7 +28,10 @@ use crate::wire::{self, Message};
 
 /// The largest read or write in one message, well within the negotiated
 /// message ceiling.
-pub const CHUNK: usize = 1024 * 1024;
+pub const CHUNK: usize = WANT as usize;
+
+/// [`CHUNK`] as the length a `READ` asks for.
+const WANT: u32 = 1024 * 1024;
 
 /// What a guest asks the server to agree to: names in UTF-16, NTLM.
 const GUEST: u32 = NEGOTIATE_UNICODE | NEGOTIATE_NTLM;
@@ -48,14 +51,31 @@ pub enum Logon {
     },
 }
 
+/// By hand: a presentation is a mechanism's, with no `Debug`.
+impl std::fmt::Debug for Logon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Presented(_) => f.debug_tuple("Presented").finish_non_exhaustive(),
+            Self::Guest { domain, user } => (f.debug_struct("Guest"))
+                .field("domain", domain)
+                .field("user", user)
+                .finish(),
+        }
+    }
+}
+
 /// One session on one tree, kept between files while the server keeps it
 /// open.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     session_id: u64,
     tree_id: u32,
     next_message_id: u64,
+    /// Files a body let go of before its end: closed before the next
+    /// request, so letting go never waits on the server.
+    let_go: Vec<FileId>,
 }
 
 impl Client {
@@ -79,6 +99,7 @@ impl Client {
             session_id: 0,
             tree_id: 0,
             next_message_id: 0,
+            let_go: Vec::new(),
         };
         client.negotiate()?;
         client.session_setup(logon)?;
@@ -87,9 +108,8 @@ impl Client {
     }
 
     fn negotiate(&mut self) -> Result<()> {
-        let answer = self.call(wire::NEGOTIATE, message::negotiate_request())?;
-        let _ = answer;
-        Ok(())
+        self.call(wire::NEGOTIATE, message::negotiate_request())
+            .map(|_| ())
     }
 
     /// The two legs of the session setup, carrying `logon`'s tokens.
@@ -97,9 +117,9 @@ impl Client {
         match logon {
             Logon::Presented(mut presentation) => {
                 let negotiate = token(presentation.step(&[])?)?;
-                let challenge = self.offered(&negotiate)?;
+                let challenge = self.offered(negotiate.bytes())?;
                 let authenticate = token(presentation.step(&challenge)?)?;
-                self.logged_on(&authenticate)
+                self.logged_on(authenticate.bytes())
             }
             Logon::Guest { domain, user } => {
                 let challenge = self.offered(&Negotiate::new(GUEST).to_bytes())?;
@@ -119,7 +139,7 @@ impl Client {
     /// The first leg: `negotiate` goes, and the server's CHALLENGE comes
     /// back as it came, with the session it opened.
     fn offered(&mut self, negotiate: &[u8]) -> Result<Vec<u8>> {
-        let setup = message::session_setup(false, negotiate);
+        let setup = message::session_setup_request(negotiate)?;
         let request = Message::request(wire::SESSION_SETUP, self.take_id(), setup);
         let challenge = self.exchange(&request)?;
         if challenge.status != wire::STATUS_MORE_PROCESSING {
@@ -134,7 +154,7 @@ impl Client {
     fn logged_on(&mut self, authenticate: &[u8]) -> Result<()> {
         let answer = self.call(
             wire::SESSION_SETUP,
-            message::session_setup(false, authenticate),
+            message::session_setup_request(authenticate)?,
         )?;
         if answer.status != wire::STATUS_SUCCESS {
             return Err(status_error("the logon", answer.status));
@@ -143,7 +163,7 @@ impl Client {
     }
 
     fn tree_connect(&mut self, share: &str) -> Result<()> {
-        let answer = self.call(wire::TREE_CONNECT, message::tree_connect_request(share))?;
+        let answer = self.call(wire::TREE_CONNECT, message::tree_connect_request(share)?)?;
         self.tree_id = answer.tree_id;
         Ok(())
     }
@@ -153,7 +173,7 @@ impl Client {
     /// # Errors
     /// Where there is no such file, or the server refused.
     pub fn open(&mut self, name: &str) -> Result<(FileId, u64)> {
-        let request = message::create_request(name, message::FILE_OPEN, 0);
+        let request = message::create_request(name, message::FILE_OPEN, 0)?;
         message::created(&self.call(wire::CREATE, request)?.body)
     }
 
@@ -163,7 +183,7 @@ impl Client {
     /// Where there is no such file, or the server refused.
     fn open_to_delete(&mut self, name: &str) -> Result<FileId> {
         let request =
-            message::create_request(name, message::FILE_OPEN, message::FILE_DELETE_ON_CLOSE);
+            message::create_request(name, message::FILE_OPEN, message::FILE_DELETE_ON_CLOSE)?;
         Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
     }
 
@@ -172,7 +192,7 @@ impl Client {
     /// # Errors
     /// Where the name is taken, or the server refused.
     pub fn create(&mut self, name: &str) -> Result<FileId> {
-        let request = message::create_request(name, message::FILE_CREATE, 0);
+        let request = message::create_request(name, message::FILE_CREATE, 0)?;
         Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
     }
 
@@ -183,7 +203,7 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     pub fn rename(&mut self, id: FileId, target: &str) -> Result<()> {
-        self.call(wire::SET_INFO, message::rename_request(id, target, true))?;
+        self.call(wire::SET_INFO, message::rename_request(id, target, true)?)?;
         Ok(())
     }
 
@@ -201,7 +221,7 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     fn open_root(&mut self) -> Result<FileId> {
-        let request = message::create_request("", message::FILE_OPEN, message::FILE_DIRECTORY);
+        let request = message::create_request("", message::FILE_OPEN, message::FILE_DIRECTORY)?;
         Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
     }
 
@@ -213,15 +233,17 @@ impl Client {
     pub fn write_all(&mut self, id: FileId, outgoing: &transport::Outgoing<'_>) -> Result<()> {
         let mut offset = 0u64;
         outgoing.pieces(CHUNK, |chunk| {
-            let request = message::write_request(id, offset, chunk);
-            let written = message::written(&self.call(wire::WRITE, request)?.body) as usize;
+            let request = message::write_request(id, offset, chunk)?;
+            let written = message::written(&self.call(wire::WRITE, request)?.body)? as usize;
             if written != chunk.len() {
                 return Err(protocol_error(format!(
                     "the server wrote {written} of {} bytes",
                     chunk.len()
                 )));
             }
-            offset += written as u64;
+            offset = offset
+                .checked_add(written as u64)
+                .ok_or_else(|| protocol_error("a file past what an offset says"))?;
             Ok(())
         })?;
         Ok(())
@@ -233,8 +255,7 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     pub fn read_at(&mut self, id: FileId, offset: u64) -> Result<Option<Vec<u8>>> {
-        let want = u32::try_from(CHUNK).unwrap_or(u32::MAX);
-        let answer = self.call(wire::READ, message::read_request(id, offset, want))?;
+        let answer = self.call(wire::READ, message::read_request(id, offset, WANT))?;
         if answer.status == wire::STATUS_END_OF_FILE {
             return Ok(None);
         }
@@ -248,7 +269,7 @@ impl Client {
     /// Where the server refused.
     pub fn list(&mut self, pattern: &str) -> Result<Vec<Listed>> {
         let root = self.open_root()?;
-        let request = directory::request(root, pattern);
+        let request = directory::request(root, pattern)?;
         let answer =
             self.call_allowing(wire::QUERY_DIRECTORY, request, wire::STATUS_NO_MORE_FILES)?;
         self.close(root)?;
@@ -270,19 +291,16 @@ impl Client {
         Ok(())
     }
 
-    /// Log off and hang up.
-    ///
-    /// # Errors
-    /// Where the server had already gone.
-    pub fn logoff(mut self) -> Result<()> {
-        let mut request = Message::request(wire::LOGOFF, self.take_id(), vec![4, 0, 0, 0]);
-        request.session_id = self.session_id;
-        request.write(&mut self.writer)
+    /// Close `id` before the next request: what a body let go of before its
+    /// end asks as it is dropped, which neither waits nor fails.
+    pub fn close_later(&mut self, id: FileId) {
+        self.let_go.push(id);
     }
 
     fn take_id(&mut self) -> u64 {
         let id = self.next_message_id;
-        self.next_message_id += 1;
+        // One session never sends 2^64 messages.
+        self.next_message_id = id.wrapping_add(1);
         id
     }
 
@@ -293,6 +311,14 @@ impl Client {
     /// One message and its answer; a status other than success or `allow`
     /// is the error it names.
     fn call_allowing(&mut self, command: u16, body: Vec<u8>, allow: u32) -> Result<Message> {
+        for id in std::mem::take(&mut self.let_go) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a file nobody reads; the request that follows says whether the session \
+                          holds, and the session's end closes what this leaves"
+            )]
+            let _ = self.close(id);
+        }
         let mut request = Message::request(command, self.take_id(), body);
         request.session_id = self.session_id;
         request.tree_id = self.tree_id;
@@ -323,11 +349,12 @@ impl Pooled for Client {
     }
 }
 
-/// The security token a presentation's `step` says; a presentation that
-/// ended before the session setup did is refused.
-fn token(step: Step) -> Result<Vec<u8>> {
+/// The security token a presentation's `step` says, kept as it was said so
+/// it is zeroed as it is dropped; a presentation that ended before the
+/// session setup did is refused.
+fn token(step: Step) -> Result<Said> {
     match step {
-        Step::Send(said) => Ok(said.bytes().to_vec()),
+        Step::Send(said) => Ok(said),
         Step::Done => Err(TransportError::permanent(
             "the logon's presentation ended before the session setup did",
         )),

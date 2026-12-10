@@ -2,16 +2,24 @@
 //! the request a client sends and the response a server answers, for the
 //! nine commands that carry one file — negotiate, session setup, tree
 //! connect, create, write, read, close, query directory, and set info,
-//! which renames a sent file into place. The fixed parts and their
-//! structure sizes, offsets and dispositions are the specification's; a
-//! directory entry is carried in a simplified shape, since this crate's
-//! own server is the only reader of it.
+//! which renames a sent file into place (`message/rename.rs`). The fixed
+//! parts and their structure sizes, offsets and dispositions are the
+//! specification's; a directory entry is carried in a simplified shape,
+//! since this crate's own server is the only reader of it.
+//!
+//! A body is written with codec's writer and read off codec's cursor: a
+//! field past the end is refused, and a length its field cannot say is
+//! refused rather than cut to fit ([`fitting`]; since 2026-12-09).
 
-use transport::error::{Result, protocol_error};
+mod rename;
 
-use crate::wire::{
-    HEADER, get_u16, get_u32, get_u64, push_u16, push_u32, push_u64, region, wide_region,
-};
+use codec::cursor::Cursor;
+use codec::writer::ByteWriter;
+use transport::error::{Result, fitting};
+
+use crate::wire::{HEADER_SIZE, region};
+
+pub use rename::{rename_fields, rename_request, set_info_response};
 
 /// `FILE_OPEN`: open an existing file.
 pub const FILE_OPEN: u32 = 1;
@@ -25,6 +33,10 @@ pub const FILE_DIRECTORY: u32 = 0x0000_0001;
 /// closed.
 pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 
+/// Where a `READ` response's data starts, counted from the header: its
+/// one-byte `DataOffset`, past the header and the sixteen fixed bytes.
+const READ_DATA_OFFSET: u8 = 64 + 16;
+
 /// A sixteen-byte SMB2 file id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileId(pub [u8; 16]);
@@ -34,91 +46,90 @@ impl FileId {
     /// hands out an id no open file shares.
     #[must_use]
     pub fn of(seed: u64) -> Self {
-        let mut id = [0u8; 16];
-        id[0..8].copy_from_slice(&seed.to_le_bytes());
-        id[8..16].copy_from_slice(&seed.rotate_left(32).to_le_bytes());
-        Self(id)
+        let halves = u128::from(seed) | (u128::from(seed.rotate_left(32)) << 64);
+        Self(halves.to_le_bytes())
     }
 
-    pub(crate) fn read(bytes: &[u8], at: usize) -> Result<Self> {
-        bytes
-            .get(at..at + 16)
-            .and_then(|slice| slice.try_into().ok())
-            .map(Self)
-            .ok_or_else(|| protocol_error("a file id cut short"))
+    /// The sixteen bytes next off `fields`.
+    pub(crate) fn take(fields: &mut Cursor<'_>) -> Result<Self> {
+        Ok(Self(fields.u128_le()?.to_le_bytes()))
     }
 }
 
 /// A `NEGOTIATE` request offering the 2.0.2 dialect.
 #[must_use]
 pub fn negotiate_request() -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 36);
-    push_u16(&mut out, 1);
-    push_u16(&mut out, 1);
-    push_u16(&mut out, 0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&[0u8; 16]);
-    push_u16(&mut out, 0x0202);
+    let mut out = Vec::with_capacity(30);
+    out.u16_le(36).u16_le(1).u16_le(1).u16_le(0).u32_le(0);
+    out.bytes(&[0; 16]).u16_le(0x0202);
     out
 }
 
 /// A `NEGOTIATE` response naming the 2.0.2 dialect.
 #[must_use]
 pub fn negotiate_response() -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 65);
-    push_u16(&mut out, 1);
-    push_u16(&mut out, 0x0202);
-    out.extend_from_slice(&[0u8; 32]);
+    let mut out = Vec::with_capacity(38);
+    out.u16_le(65).u16_le(1).u16_le(0x0202).bytes(&[0; 32]);
     out
 }
 
-/// A `SESSION_SETUP` request or response carrying `token` as its security
-/// buffer; the request's fixed part is twenty-four bytes, the response's
-/// eight.
-#[must_use]
-pub fn session_setup(is_response: bool, token: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    if is_response {
-        push_u16(&mut out, 9);
-        push_u16(&mut out, 0);
-        push_u16(&mut out, u16::try_from(HEADER + 8).unwrap_or(u16::MAX));
-        push_u16(&mut out, u16::try_from(token.len()).unwrap_or(u16::MAX));
-    } else {
-        push_u16(&mut out, 25);
-        out.push(0);
-        out.push(0);
-        push_u32(&mut out, 0);
-        push_u32(&mut out, 0);
-        push_u16(&mut out, u16::try_from(HEADER + 24).unwrap_or(u16::MAX));
-        push_u16(&mut out, u16::try_from(token.len()).unwrap_or(u16::MAX));
-        push_u64(&mut out, 0);
-    }
-    out.extend_from_slice(token);
-    out
+/// A `SESSION_SETUP` request carrying `token` as its security buffer, past
+/// a fixed part of twenty-four bytes.
+///
+/// # Errors
+/// Where `token` is longer than its length field says.
+pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
+    let length: u16 = fitting(token.len(), "a security token over its two-byte length")?;
+    let mut out = Vec::with_capacity(token.len().saturating_add(24));
+    out.u16_le(25).byte(0).byte(0).u32_le(0).u32_le(0);
+    out.u16_le(HEADER_SIZE + 24).u16_le(length).u64_le(0);
+    out.bytes(token);
+    Ok(out)
+}
+
+/// A `SESSION_SETUP` response carrying `token` as its security buffer, past
+/// a fixed part of eight bytes.
+///
+/// # Errors
+/// Where `token` is longer than its length field says.
+pub fn session_setup_response(token: &[u8]) -> Result<Vec<u8>> {
+    let length: u16 = fitting(token.len(), "a security token over its two-byte length")?;
+    let mut out = Vec::with_capacity(token.len().saturating_add(8));
+    out.u16_le(9)
+        .u16_le(0)
+        .u16_le(HEADER_SIZE + 8)
+        .u16_le(length);
+    out.bytes(token);
+    Ok(out)
 }
 
 /// The security buffer a session setup carries.
 ///
 /// # Errors
-/// Where the buffer runs past the message.
+/// Where the fixed part is cut short or the buffer runs past the message.
 pub fn session_token(body: &[u8]) -> Result<&[u8]> {
-    let offset_at = if get_u16(body, 0) == 9 { 4 } else { 12 };
-    region(body, get_u16(body, offset_at), get_u16(body, offset_at + 2))
+    let mut fields = Cursor::new(body);
+    // A response names its buffer at four, a request at twelve.
+    let to_buffer = if fields.u16_le()? == 9 { 2 } else { 10 };
+    fields.skip(to_buffer)?;
+    let (offset, length) = (fields.u16_le()?, fields.u16_le()?);
+    region(body, offset, length.into())
 }
 
 /// A `TREE_CONNECT` request for `path` — `\\server\share`.
-#[must_use]
-pub fn tree_connect_request(path: &str) -> Vec<u8> {
+///
+/// # Errors
+/// Where `path` is longer than its length field says.
+pub fn tree_connect_request(path: &str) -> Result<Vec<u8>> {
     let name = codec::utf16::encode(path);
-    let mut out = Vec::new();
-    push_u16(&mut out, 9);
-    push_u16(&mut out, 0);
-    push_u16(&mut out, u16::try_from(HEADER + 8).unwrap_or(u16::MAX));
-    push_u16(&mut out, u16::try_from(name.len()).unwrap_or(u16::MAX));
-    out.extend_from_slice(&name);
-    out
+    let mut out = Vec::with_capacity(name.len().saturating_add(8));
+    out.u16_le(9).u16_le(0).u16_le(HEADER_SIZE + 8);
+    out.u16_le(fitting(
+        name.len(),
+        "a share's path over its two-byte length",
+    )?)
+    .bytes(&name);
+    Ok(out)
 }
 
 /// The path a tree connect names.
@@ -126,58 +137,55 @@ pub fn tree_connect_request(path: &str) -> Vec<u8> {
 /// # Errors
 /// Where the path runs past the message.
 pub fn tree_connect_path(body: &[u8]) -> Result<String> {
+    let mut fields = Cursor::new(body);
+    fields.skip(4)?;
+    let (offset, length) = (fields.u16_le()?, fields.u16_le()?);
     Ok(codec::utf16::decode_lossy(region(
         body,
-        get_u16(body, 4),
-        get_u16(body, 6),
+        offset,
+        length.into(),
     )?))
 }
 
 /// A `TREE_CONNECT` response for a disk share.
 #[must_use]
 pub fn tree_connect_response() -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 16);
-    out.push(1);
-    out.push(0);
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0x001F_01FF);
+    let mut out = Vec::with_capacity(12);
+    out.u16_le(16).byte(1).byte(0).u32_le(0).u32_le(0x001F_01FF);
     out
 }
 
 /// A `CREATE` request for `name` with `disposition` and `options`.
-#[must_use]
-pub fn create_request(name: &str, disposition: u32, options: u32) -> Vec<u8> {
+///
+/// # Errors
+/// Where `name` is longer than its length field says.
+pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<u8>> {
     let encoded = codec::utf16::encode(name);
-    let mut out = Vec::new();
-    push_u16(&mut out, 57);
-    out.push(0);
-    out.push(0);
-    push_u32(&mut out, 2);
-    push_u64(&mut out, 0);
-    push_u64(&mut out, 0);
-    push_u32(&mut out, 0x001F_01FF);
-    push_u32(&mut out, 0x0000_0080);
-    push_u32(&mut out, 7);
-    push_u32(&mut out, disposition);
-    push_u32(&mut out, options);
-    let name_offset = HEADER + 56;
-    push_u16(&mut out, u16::try_from(name_offset).unwrap_or(u16::MAX));
-    push_u16(&mut out, u16::try_from(encoded.len()).unwrap_or(u16::MAX));
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&encoded);
-    out
+    let mut out = Vec::with_capacity(encoded.len().saturating_add(56));
+    out.u16_le(57).byte(0).byte(0).u32_le(2).u64_le(0).u64_le(0);
+    // Access, attributes, sharing, then what to do and how.
+    out.u32_le(0x001F_01FF).u32_le(0x0000_0080).u32_le(7);
+    out.u32_le(disposition)
+        .u32_le(options)
+        .u16_le(HEADER_SIZE + 56);
+    out.u16_le(fitting(
+        encoded.len(),
+        "a file name over its two-byte length",
+    )?);
+    out.u32_le(0).u32_le(0).bytes(&encoded);
+    Ok(out)
 }
 
 /// The name, disposition and options a create names.
 ///
 /// # Errors
-/// Where the name runs past the message.
+/// Where the fixed part is cut short or the name runs past the message.
 pub fn create_fields(body: &[u8]) -> Result<(String, u32, u32)> {
-    let disposition = get_u32(body, 36);
-    let options = get_u32(body, 40);
-    let name = codec::utf16::decode_lossy(region(body, get_u16(body, 44), get_u16(body, 46))?);
+    let mut fields = Cursor::new(body);
+    fields.skip(36)?;
+    let (disposition, options) = (fields.u32_le()?, fields.u32_le()?);
+    let (offset, length) = (fields.u16_le()?, fields.u16_le()?);
+    let name = codec::utf16::decode_lossy(region(body, offset, length.into())?);
     Ok((name, disposition, options))
 }
 
@@ -185,19 +193,16 @@ pub fn create_fields(body: &[u8]) -> Result<(String, u32, u32)> {
 /// long.
 #[must_use]
 pub fn create_response(id: FileId, end_of_file: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 89);
-    out.push(0);
-    out.push(0);
-    push_u32(&mut out, 1);
+    let mut out = Vec::with_capacity(80);
+    out.u16_le(89).byte(0).byte(0).u32_le(1);
+    // Created, accessed, written and changed.
     for _ in 0..4 {
-        push_u64(&mut out, 0);
+        out.u64_le(0);
     }
-    push_u64(&mut out, end_of_file);
-    push_u64(&mut out, end_of_file);
-    push_u32(&mut out, 0x0000_0080);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&id.0);
+    out.u64_le(end_of_file)
+        .u64_le(end_of_file)
+        .u32_le(0x0000_0080);
+    out.u32_le(0).bytes(&id.0);
     out
 }
 
@@ -206,71 +211,76 @@ pub fn create_response(id: FileId, end_of_file: u64) -> Vec<u8> {
 /// # Errors
 /// Where the response is cut short.
 pub fn created(body: &[u8]) -> Result<(FileId, u64)> {
-    Ok((FileId::read(body, 64)?, get_u64(body, 48)))
+    let mut fields = Cursor::new(body);
+    fields.skip(48)?;
+    let end_of_file = fields.u64_le()?;
+    // The attributes and the reserved word.
+    fields.skip(8)?;
+    Ok((FileId::take(&mut fields)?, end_of_file))
 }
 
 /// A `WRITE` request putting `data` at `offset` of `id`.
-#[must_use]
-pub fn write_request(id: FileId, offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 49);
-    push_u16(&mut out, u16::try_from(HEADER + 48).unwrap_or(u16::MAX));
-    push_u32(&mut out, u32::try_from(data.len()).unwrap_or(u32::MAX));
-    push_u64(&mut out, offset);
-    out.extend_from_slice(&id.0);
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0);
-    push_u16(&mut out, 0);
-    push_u16(&mut out, 0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(data);
-    out
-}
-
-/// The file id, offset and data a write carries.
 ///
 /// # Errors
-/// Where the data runs past the message.
-pub fn write_fields(body: &[u8]) -> Result<(FileId, u64, Vec<u8>)> {
-    let id = FileId::read(body, 16)?;
-    let offset = get_u64(body, 8);
-    let data = wide_region(body, get_u16(body, 2), get_u32(body, 4))?;
-    Ok((id, offset, data.to_vec()))
+/// Where `data` is longer than its length field says.
+pub fn write_request(id: FileId, offset: u64, data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len().saturating_add(48));
+    out.u16_le(49).u16_le(HEADER_SIZE + 48);
+    out.u32_le(fitting(data.len(), "a write over its four-byte length")?)
+        .u64_le(offset);
+    out.bytes(&id.0)
+        .u32_le(0)
+        .u32_le(0)
+        .u16_le(0)
+        .u16_le(0)
+        .u32_le(0);
+    out.bytes(data);
+    Ok(out)
+}
+
+/// The file id, offset and data a write carries, the data borrowed from
+/// `body`.
+///
+/// # Errors
+/// Where the fixed part is cut short or the data runs past the message.
+pub fn write_fields(body: &[u8]) -> Result<(FileId, u64, &[u8])> {
+    let mut fields = Cursor::new(body);
+    fields.skip(2)?;
+    let (data_offset, length) = (fields.u16_le()?, fields.u32_le()?);
+    let offset = fields.u64_le()?;
+    let id = FileId::take(&mut fields)?;
+    Ok((id, offset, region(body, data_offset, length)?))
 }
 
 /// A `WRITE` response reporting `count` bytes written.
 #[must_use]
 pub fn write_response(count: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 17);
-    push_u16(&mut out, 0);
-    push_u32(&mut out, count);
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0);
+    let mut out = Vec::with_capacity(16);
+    out.u16_le(17).u16_le(0).u32_le(count).u32_le(0).u32_le(0);
     out
 }
 
 /// The count a write response reports.
-#[must_use]
-pub fn written(body: &[u8]) -> u32 {
-    get_u32(body, 4)
+///
+/// # Errors
+/// Where the response is cut short.
+pub fn written(body: &[u8]) -> Result<u32> {
+    let mut fields = Cursor::new(body);
+    fields.skip(4)?;
+    Ok(fields.u32_le()?)
 }
 
 /// A `READ` request for `length` bytes at `offset` of `id`.
 #[must_use]
 pub fn read_request(id: FileId, offset: u64, length: u32) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 49);
-    out.push(0);
-    out.push(0);
-    push_u32(&mut out, length);
-    push_u64(&mut out, offset);
-    out.extend_from_slice(&id.0);
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0);
-    push_u16(&mut out, 0);
-    push_u16(&mut out, 0);
+    let mut out = Vec::with_capacity(48);
+    out.u16_le(49).byte(0).byte(0).u32_le(length).u64_le(offset);
+    out.bytes(&id.0)
+        .u32_le(0)
+        .u32_le(0)
+        .u32_le(0)
+        .u16_le(0)
+        .u16_le(0);
     out
 }
 
@@ -279,43 +289,43 @@ pub fn read_request(id: FileId, offset: u64, length: u32) -> Vec<u8> {
 /// # Errors
 /// Where the request is cut short.
 pub fn read_fields(body: &[u8]) -> Result<(FileId, u64, u32)> {
-    let length = get_u32(body, 4);
-    let offset = get_u64(body, 8);
-    let id = FileId::read(body, 16)?;
-    Ok((id, offset, length))
+    let mut fields = Cursor::new(body);
+    fields.skip(4)?;
+    let (length, offset) = (fields.u32_le()?, fields.u64_le()?);
+    Ok((FileId::take(&mut fields)?, offset, length))
 }
 
 /// A `READ` response carrying `data`.
-#[must_use]
-pub fn read_response(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 17);
-    out.push(u8::try_from(HEADER + 16).unwrap_or(u8::MAX));
-    out.push(0);
-    push_u32(&mut out, u32::try_from(data.len()).unwrap_or(u32::MAX));
-    push_u32(&mut out, 0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(data);
-    out
+///
+/// # Errors
+/// Where `data` is longer than its length field says.
+pub fn read_response(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len().saturating_add(16));
+    out.u16_le(17).byte(READ_DATA_OFFSET).byte(0);
+    out.u32_le(fitting(data.len(), "a read over its four-byte length")?)
+        .u32_le(0)
+        .u32_le(0);
+    out.bytes(data);
+    Ok(out)
 }
 
 /// The data a read response carries.
 ///
 /// # Errors
-/// Where the data runs past the message.
+/// Where the fixed part is cut short or the data runs past the message.
 pub fn read_data(body: &[u8]) -> Result<Vec<u8>> {
-    let offset = u16::from(*body.get(2).unwrap_or(&0));
-    Ok(wide_region(body, offset, get_u32(body, 4))?.to_vec())
+    let mut fields = Cursor::new(body);
+    fields.skip(2)?;
+    let offset = fields.byte()?;
+    fields.skip(1)?;
+    Ok(region(body, offset.into(), fields.u32_le()?)?.to_vec())
 }
 
 /// A `CLOSE` request for `id`.
 #[must_use]
 pub fn close_request(id: FileId) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 24);
-    push_u16(&mut out, 0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&id.0);
+    let mut out = Vec::with_capacity(24);
+    out.u16_le(24).u16_le(0).u32_le(0).bytes(&id.0);
     out
 }
 
@@ -324,98 +334,47 @@ pub fn close_request(id: FileId) -> Vec<u8> {
 /// # Errors
 /// Where the request is cut short.
 pub fn close_id(body: &[u8]) -> Result<FileId> {
-    FileId::read(body, 8)
+    let mut fields = Cursor::new(body);
+    fields.skip(8)?;
+    FileId::take(&mut fields)
 }
 
 /// A `CLOSE` response.
 #[must_use]
 pub fn close_response() -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u16(&mut out, 60);
-    out.extend_from_slice(&[0u8; 58]);
+    let mut out = Vec::with_capacity(60);
+    out.u16_le(60).bytes(&[0; 58]);
     out
-}
-
-/// What a rename's `SET_INFO` sets: `SMB2_0_INFO_FILE` and
-/// `FileRenameInformation`.
-const RENAME: [u8; 2] = [1, 10];
-
-/// A `SET_INFO` request renaming `id` to `target`, a name from the share's
-/// root, over a file lying there where `replace` says: the
-/// `FILE_RENAME_INFORMATION_TYPE_2` of MS-FSCC section 2.4.37.2.
-#[must_use]
-pub fn rename_request(id: FileId, target: &str, replace: bool) -> Vec<u8> {
-    let name = codec::utf16::encode(target);
-    let mut out = Vec::new();
-    push_u16(&mut out, 33);
-    out.extend_from_slice(&RENAME);
-    push_u32(&mut out, u32::try_from(20 + name.len()).unwrap_or(u32::MAX));
-    push_u16(&mut out, u16::try_from(HEADER + 32).unwrap_or(u16::MAX));
-    push_u16(&mut out, 0);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&id.0);
-    // ReplaceIfExists, seven reserved bytes and no root directory.
-    out.push(u8::from(replace));
-    out.extend_from_slice(&[0u8; 15]);
-    push_u32(&mut out, u32::try_from(name.len()).unwrap_or(u32::MAX));
-    out.extend_from_slice(&name);
-    out
-}
-
-/// The file id a rename names, the name it is renamed to, and whether it
-/// replaces a file lying there.
-///
-/// # Errors
-/// Where the `SET_INFO` sets anything but a rename, or is cut short.
-pub fn rename_fields(body: &[u8]) -> Result<(FileId, String, bool)> {
-    if body.get(2..4) != Some(&RENAME[..]) {
-        return Err(protocol_error("a SET_INFO that is no rename"));
-    }
-    let id = FileId::read(body, 16)?;
-    let information = wide_region(body, get_u16(body, 8), get_u32(body, 4))?;
-    let length = usize::try_from(get_u32(information, 16)).unwrap_or(usize::MAX);
-    let name = (information.get(20..20usize.saturating_add(length)))
-        .ok_or_else(|| protocol_error("a new name past the end of the rename"))?;
-    let replace = information.first().is_some_and(|replace| *replace != 0);
-    Ok((id, codec::utf16::decode_lossy(name), replace))
-}
-
-/// A `SET_INFO` response.
-#[must_use]
-pub fn set_info_response() -> Vec<u8> {
-    vec![2, 0]
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
     fn a_session_setup_and_a_tree_connect_carry_their_out_of_line_fields() {
-        let token = b"NTLMSSP\0token".to_vec();
+        let token = b"NTLMSSP\0token";
         assert_eq!(
-            session_token(&session_setup(false, &token)).expect("req"),
+            session_token(&session_setup_request(token).expect("req")).expect("req"),
             token
         );
         assert_eq!(
-            session_token(&session_setup(true, &token)).expect("resp"),
+            session_token(&session_setup_response(token).expect("resp")).expect("resp"),
             token
         );
         let path = r"\\server\share";
         assert_eq!(
-            tree_connect_path(&tree_connect_request(path)).expect("path"),
+            tree_connect_path(&tree_connect_request(path).expect("path")).expect("path"),
             path
         );
     }
 
     #[test]
     fn a_create_write_read_and_close_round_trip_their_ids_and_bytes() {
-        let (name, disp, options) = create_fields(&create_request(
-            "orders.edi",
-            FILE_OPEN,
-            FILE_DELETE_ON_CLOSE,
-        ))
-        .expect("create");
+        let request = create_request("orders.edi", FILE_OPEN, FILE_DELETE_ON_CLOSE);
+        let (name, disp, options) = create_fields(&request.expect("request")).expect("create");
         assert_eq!(
             (name.as_str(), disp, options),
             ("orders.edi", FILE_OPEN, FILE_DELETE_ON_CLOSE)
@@ -423,12 +382,14 @@ mod tests {
         let id = FileId::of(42);
         let (created_id, len) = created(&create_response(id, 7)).expect("created");
         assert_eq!((created_id, len), (id, 7));
-        let (wid, off, data) = write_fields(&write_request(id, 8, b"\0\xff")).expect("write");
-        assert_eq!((wid, off, data), (id, 8, b"\0\xff".to_vec()));
-        assert_eq!(written(&write_response(2)), 2);
+        let request = write_request(id, 8, b"\0\xff").expect("request");
+        let (wid, off, data) = write_fields(&request).expect("write");
+        assert_eq!((wid, off, data), (id, 8, &b"\0\xff"[..]));
+        assert_eq!(written(&write_response(2)).expect("count"), 2);
         let (rid, roff, rlen) = read_fields(&read_request(id, 0, 16)).expect("read");
         assert_eq!((rid, roff, rlen), (id, 0, 16));
-        assert_eq!(read_data(&read_response(b"data")).expect("data"), b"data");
+        let response = read_response(b"data").expect("response");
+        assert_eq!(read_data(&response).expect("data"), b"data");
         assert_eq!(close_id(&close_request(id)).expect("close"), id);
     }
 
@@ -437,16 +398,44 @@ mod tests {
     #[test]
     fn a_rename_round_trips_its_id_name_and_replacing() {
         let id = FileId::of(7);
-        let request = rename_request(id, "in\\order.edi", true);
+        let request = rename_request(id, "in\\order.edi", true).expect("request");
         assert_eq!(
             rename_fields(&request).expect("rename"),
             (id, "in\\order.edi".to_string(), true)
         );
-        let kept = rename_fields(&rename_request(id, "1.edi", false)).expect("kept");
-        assert!(!kept.2, "not over a file lying there");
+        let kept = rename_request(id, "1.edi", false).expect("request");
+        assert!(
+            !rename_fields(&kept).expect("kept").2,
+            "not over a file lying there"
+        );
         let mut other = request;
         other[3] = 4;
-        assert!(rename_fields(&other).is_err(), "FileBasicInformation");
+        assert_matches!(rename_fields(&other), Err(_), "FileBasicInformation");
         assert_eq!(set_info_response(), [2, 0]);
+    }
+
+    /// Until 2026-12-09 a field past the end of a body read as zero, and a
+    /// name longer than its length field said was cut to fit; both are
+    /// refused.
+    #[test]
+    fn a_body_cut_short_and_a_name_its_field_cannot_say_are_refused() {
+        assert_matches!(written(&[17, 0]), Err(_), "a write response cut short");
+        assert_matches!(created(&[0; 60]), Err(_), "a create response with no id");
+        assert_matches!(read_data(&[17]), Err(_), "a read response cut short");
+        assert_matches!(session_token(&[]), Err(_), "no fixed part");
+        let long = "x".repeat(40_000);
+        let refused = create_request(&long, FILE_CREATE, 0).expect_err("over a u16");
+        assert!(
+            refused
+                .message
+                .contains("a file name over its two-byte length: 80000"),
+            "{refused}"
+        );
+        assert_matches!(tree_connect_request(&long), Err(_));
+        assert_matches!(
+            session_setup_request(long.as_bytes()),
+            Ok(_),
+            "40000 bytes fit"
+        );
     }
 }
