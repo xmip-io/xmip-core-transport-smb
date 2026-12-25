@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
 use transport::body::chunked;
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::Pooled;
 use transport::{Acknowledgement, Arrived, Refused, Verdict};
 
@@ -65,10 +65,11 @@ impl Connection {
             Verdict::Accepted if remove => connection.with(|client| client.remove(&removing)),
             Verdict::Accepted | Verdict::Refused(_) | Verdict::Failed => Ok(()),
         });
-        let acknowledgement = refused.remembering(name.clone(), stamp, told);
+        let acknowledgement = refused.retained(name.clone(), stamp, told, !remove);
         let mut file = ShareFile {
             connection: self.clone(),
             name,
+            listed: stamp.length,
             open: None,
             offset: 0,
         };
@@ -89,6 +90,7 @@ struct ShareFile {
     name: String,
     /// The open file and its length as it was opened, or `None` before the
     /// first read and after the end.
+    listed: u64,
     open: Option<(FileId, u64)>,
     /// Where the next `READ` starts.
     offset: u64,
@@ -104,6 +106,9 @@ impl ShareFile {
             None if self.offset > 0 => return Ok(None),
             None => *self.open.insert(client.open(&self.name)?),
         };
+        if length != self.listed {
+            return Err(TransportError::retryable("the file changed after listing"));
+        }
         // The length the open answered ends the file without a `READ` more.
         let read = if self.offset < length {
             client.read_at(id, self.offset)?
@@ -114,7 +119,15 @@ impl ShareFile {
             drop(client);
             self.offset = (self.offset.checked_add(chunk.len() as u64))
                 .ok_or_else(|| protocol_error("a file past what an offset says"))?;
+            if self.offset > length {
+                return Err(TransportError::retryable("the file grew during the read"));
+            }
             return Ok(Some(chunk));
+        }
+        if self.offset != length {
+            return Err(TransportError::retryable(
+                "the file ended before its declared length",
+            ));
         }
         let closed = client.close(id);
         drop(client);

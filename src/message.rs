@@ -15,7 +15,7 @@ mod rename;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, fitting};
+use transport::error::{Result, fitting, protocol_error};
 
 use crate::wire::{HEADER_SIZE, region};
 
@@ -68,9 +68,34 @@ pub fn negotiate_request() -> Vec<u8> {
 /// A `NEGOTIATE` response naming the 2.0.2 dialect.
 #[must_use]
 pub fn negotiate_response() -> Vec<u8> {
-    let mut out = Vec::with_capacity(38);
-    out.u16_le(65).u16_le(1).u16_le(0x0202).bytes(&[0; 32]);
+    let mut out = Vec::with_capacity(64);
+    out.u16_le(65).u16_le(1).u16_le(0x0202).bytes(&[0; 22]);
+    out.u32_le(65536)
+        .u32_le(65536)
+        .u32_le(65536)
+        .bytes(&[0; 24]);
     out
+}
+
+/// The single-credit limits for the dialect this client offers.
+pub(crate) fn limits(body: &[u8]) -> Result<(u32, u32)> {
+    let mut fields = Cursor::new(body);
+    if fields.u16_le()? != 65 {
+        return Err(protocol_error("an invalid SMB negotiation response"));
+    }
+    fields.skip(2)?;
+    if fields.u16_le()? != 0x0202 {
+        return Err(protocol_error(
+            "the server selected an unoffered SMB dialect",
+        ));
+    }
+    fields.skip(26)?;
+    let read = fields.u32_le()?;
+    let write = fields.u32_le()?;
+    if read == 0 || write == 0 {
+        return Err(protocol_error("the server offered a zero transfer limit"));
+    }
+    Ok((read.min(65536), write.min(65536)))
 }
 
 /// A `SESSION_SETUP` request carrying `token` as its security buffer, past
@@ -164,7 +189,15 @@ pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<
     let mut out = Vec::with_capacity(encoded.len().saturating_add(56));
     out.u16_le(57).byte(0).byte(0).u32_le(2).u64_le(0).u64_le(0);
     // Access, attributes, sharing, then what to do and how.
-    out.u32_le(0x001F_01FF).u32_le(0x0000_0080).u32_le(7);
+    // A receive opens for read and shares only reads. A concurrent
+    // producer must close its writer before the consumer can take it.
+    let reading = disposition == FILE_OPEN && options == 0;
+    let (access, sharing) = if reading {
+        (0x0012_0089, 1)
+    } else {
+        (0x001F_01FF, 7)
+    };
+    out.u32_le(access).u32_le(0x0000_0080).u32_le(sharing);
     out.u32_le(disposition)
         .u32_le(options)
         .u16_le(HEADER_SIZE + 56);
@@ -349,6 +382,16 @@ pub fn close_response() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn negotiated_limits_never_exceed_one_credit() {
+        let mut reply = negotiate_response();
+        assert_eq!(limits(&reply).expect("limits"), (65536, 65536));
+        reply[32..36].copy_from_slice(&4096_u32.to_le_bytes());
+        reply[36..40].copy_from_slice(&1_048_576_u32.to_le_bytes());
+        assert_eq!(limits(&reply).expect("limits"), (4096, 65536));
+        assert!(limits(&reply[..39]).is_err());
+    }
+
     use std::assert_matches;
 
     use super::*;

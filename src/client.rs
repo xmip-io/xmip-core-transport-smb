@@ -31,7 +31,7 @@ use crate::wire::{self, Message};
 pub const CHUNK: usize = WANT as usize;
 
 /// [`CHUNK`] as the length a `READ` asks for.
-const WANT: u32 = 1024 * 1024;
+const WANT: u32 = 64 * 1024;
 
 /// What a guest asks the server to agree to: names in UTF-16, NTLM.
 const GUEST: u32 = NEGOTIATE_UNICODE | NEGOTIATE_NTLM;
@@ -73,6 +73,8 @@ pub struct Client {
     session_id: u64,
     tree_id: u32,
     next_message_id: u64,
+    read_limit: u32,
+    write_limit: u32,
     /// Files a body let go of before its end: closed before the next
     /// request, so letting go never waits on the server.
     let_go: Vec<FileId>,
@@ -99,6 +101,8 @@ impl Client {
             session_id: 0,
             tree_id: 0,
             next_message_id: 0,
+            read_limit: WANT,
+            write_limit: WANT,
             let_go: Vec::new(),
         };
         client.negotiate()?;
@@ -108,8 +112,9 @@ impl Client {
     }
 
     fn negotiate(&mut self) -> Result<()> {
-        self.call(wire::NEGOTIATE, message::negotiate_request())
-            .map(|_| ())
+        let response = self.call(wire::NEGOTIATE, message::negotiate_request())?;
+        (self.read_limit, self.write_limit) = message::limits(&response.body)?;
+        Ok(())
     }
 
     /// The two legs of the session setup, carrying `logon`'s tokens.
@@ -232,7 +237,7 @@ impl Client {
     /// Where the server refused or wrote short.
     pub fn write_all(&mut self, id: FileId, outgoing: &transport::Outgoing<'_>) -> Result<()> {
         let mut offset = 0u64;
-        outgoing.pieces(CHUNK, |chunk| {
+        outgoing.pieces(self.write_limit as usize, |chunk| {
             let request = message::write_request(id, offset, chunk)?;
             let written = message::written(&self.call(wire::WRITE, request)?.body)? as usize;
             if written != chunk.len() {
@@ -255,7 +260,10 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     pub fn read_at(&mut self, id: FileId, offset: u64) -> Result<Option<Vec<u8>>> {
-        let answer = self.call(wire::READ, message::read_request(id, offset, WANT))?;
+        let answer = self.call(
+            wire::READ,
+            message::read_request(id, offset, self.read_limit),
+        )?;
         if answer.status == wire::STATUS_END_OF_FILE {
             return Ok(None);
         }
@@ -369,7 +377,10 @@ pub fn status_error(what: &str, status: u32) -> TransportError {
         "{what}: {} ({status:#010x})",
         directory::status_name(status)
     );
-    if matches!(status, 0xC000_0203 | 0x8000_0011 | 0xC000_0235) {
+    if matches!(
+        status,
+        0xC000_0043 | 0xC000_0203 | 0x8000_0011 | 0xC000_0235
+    ) {
         TransportError::retryable(text)
     } else {
         TransportError::permanent(text)
