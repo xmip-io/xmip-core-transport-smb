@@ -585,6 +585,7 @@ mod tests {
                 .timing_out_after(secs(2))
                 .receive()?
                 .into_iter()
+                .inspect(|arrival| assert!(arrival.source_record().is_some()))
                 .map(Arrived::taken)
                 .collect::<Result<Vec<_>>>()?;
             Ok::<_, TransportError>((first, again))

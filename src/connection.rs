@@ -73,7 +73,20 @@ impl Connection {
             open: None,
             offset: 0,
         };
-        Arrived::new(origin, chunked(move || file.next_chunk()), acknowledgement).detected()
+        let body = chunked(move || file.next_chunk());
+        if remove {
+            return Arrived::new(origin, body, acknowledgement).detected();
+        }
+        // Keep the Ledger identity stable across reconnects and restarts.
+        // A changed body under the same stamp is a receipt conflict.
+        Arrived::new(origin.clone(), body, acknowledgement)
+            .with_record(&[
+                "smb",
+                &origin,
+                &stamp.written.to_string(),
+                &stamp.length.to_string(),
+            ])
+            .detected()
     }
 }
 
