@@ -22,9 +22,11 @@ use transport::{Exchange, Said, Step, socket};
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
 use ntlm::{Authenticate, Challenge, Negotiate};
 
-use crate::directory::{self, Listed};
+use crate::directory::{self, Listed, Stamp};
 use crate::message::{self, FileId};
 use crate::wire::{self, Message};
+
+mod removing;
 
 /// The largest read or write in one message, well within the negotiated
 /// message ceiling.
@@ -173,23 +175,13 @@ impl Client {
         Ok(())
     }
 
-    /// Open `name` as an existing file, and its length.
+    /// Open `name` as an existing file, and its stamp.
     ///
     /// # Errors
     /// Where there is no such file, or the server refused.
-    pub fn open(&mut self, name: &str) -> Result<(FileId, u64)> {
+    pub fn open(&mut self, name: &str) -> Result<(FileId, Stamp)> {
         let request = message::create_request(name, message::FILE_OPEN, 0)?;
         message::created(&self.call(wire::CREATE, request)?.body)
-    }
-
-    /// Open `name` as an existing file to be removed when it is closed.
-    ///
-    /// # Errors
-    /// Where there is no such file, or the server refused.
-    fn open_to_delete(&mut self, name: &str) -> Result<FileId> {
-        let request =
-            message::create_request(name, message::FILE_OPEN, message::FILE_DELETE_ON_CLOSE)?;
-        Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
     }
 
     /// Create `name`, never over a file lying there, and its handle.
@@ -210,15 +202,6 @@ impl Client {
     pub fn rename(&mut self, id: FileId, target: &str) -> Result<()> {
         self.call(wire::SET_INFO, message::rename_request(id, target, true)?)?;
         Ok(())
-    }
-
-    /// Remove `name`: opened to be removed as it is closed, and closed.
-    ///
-    /// # Errors
-    /// Where there is no such file, or the server refused.
-    pub fn remove(&mut self, name: &str) -> Result<()> {
-        let id = self.open_to_delete(name)?;
-        self.close(id)
     }
 
     /// Open the share's root directory.

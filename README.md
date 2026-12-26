@@ -70,8 +70,12 @@ name = "order-{message}.edi"     # billing\order-<identifier>.edi, for one recei
 
 A file is consumed only after the runtime's whole receive cycle:
 
-- **Accepted**: it is removed, opened with delete-on-close and closed,
-  unless `leave_files = true`.
+- **Accepted**: it is removed, unless `leave_files = true`, where the file
+  under its name is still the one that was read. Its removal opens it,
+  sharing it with readers only, compares the `EndOfFile` and
+  `LastWriteTime` its `CREATE` answers with those it was read under, and
+  only then has it deleted as it is closed (`FileDispositionInformation`).
+  A file put in its place meanwhile is left, and arrives itself.
 - **Refused**: it is left where it lies, whatever the setting: a refusal at
   a transport gate keeps nothing in Xmip, so the file is the only copy. This
   Location does not receive it again while it is unchanged, by the

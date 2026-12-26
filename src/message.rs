@@ -11,14 +11,17 @@
 //! field past the end is refused, and a length its field cannot say is
 //! refused rather than cut to fit ([`fitting`]; since 2026-12-09).
 
+mod removal;
 mod rename;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::error::{Result, fitting, protocol_error};
 
+use crate::directory::Stamp;
 use crate::wire::{HEADER_SIZE, region};
 
+pub use removal::{open_to_remove, removal_id, removal_request};
 pub use rename::{rename_fields, rename_request, set_info_response};
 
 /// `FILE_OPEN`: open an existing file.
@@ -185,10 +188,6 @@ pub fn tree_connect_response() -> Vec<u8> {
 /// # Errors
 /// Where `name` is longer than its length field says.
 pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<u8>> {
-    let encoded = codec::utf16::encode(name);
-    let mut out = Vec::with_capacity(encoded.len().saturating_add(56));
-    out.u16_le(57).byte(0).byte(0).u32_le(2).u64_le(0).u64_le(0);
-    // Access, attributes, sharing, then what to do and how.
     // A receive opens for read and shares only reads. A concurrent
     // producer must close its writer before the consumer can take it.
     let reading = disposition == FILE_OPEN && options == 0;
@@ -197,6 +196,20 @@ pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<
     } else {
         (0x001F_01FF, 7)
     };
+    create(name, (access, sharing), (disposition, options))
+}
+
+/// A `CREATE` request asking `access` and sharing the file as `sharing`
+/// says.
+fn create(
+    name: &str,
+    (access, sharing): (u32, u32),
+    (disposition, options): (u32, u32),
+) -> Result<Vec<u8>> {
+    let encoded = codec::utf16::encode(name);
+    let mut out = Vec::with_capacity(encoded.len().saturating_add(56));
+    out.u16_le(57).byte(0).byte(0).u32_le(2).u64_le(0).u64_le(0);
+    // Access, attributes, sharing, then what to do and how.
     out.u32_le(access).u32_le(0x0000_0080).u32_le(sharing);
     out.u32_le(disposition)
         .u32_le(options)
@@ -222,34 +235,37 @@ pub fn create_fields(body: &[u8]) -> Result<(String, u32, u32)> {
     Ok((name, disposition, options))
 }
 
-/// A `CREATE` response handing out `id` for a file `end_of_file` bytes
-/// long.
+/// A `CREATE` response handing out `id` for a file of `stamp`.
 #[must_use]
-pub fn create_response(id: FileId, end_of_file: u64) -> Vec<u8> {
+pub fn create_response(id: FileId, stamp: Stamp) -> Vec<u8> {
     let mut out = Vec::with_capacity(80);
     out.u16_le(89).byte(0).byte(0).u32_le(1);
     // Created, accessed, written and changed.
-    for _ in 0..4 {
-        out.u64_le(0);
+    for time in [stamp.written; 4] {
+        out.u64_le(time);
     }
-    out.u64_le(end_of_file)
-        .u64_le(end_of_file)
+    out.u64_le(stamp.length)
+        .u64_le(stamp.length)
         .u32_le(0x0000_0080);
     out.u32_le(0).bytes(&id.0);
     out
 }
 
-/// The file id a create response handed out, and the file's length.
+/// The file id a create response handed out, and the file's stamp.
 ///
 /// # Errors
 /// Where the response is cut short.
-pub fn created(body: &[u8]) -> Result<(FileId, u64)> {
+pub fn created(body: &[u8]) -> Result<(FileId, Stamp)> {
     let mut fields = Cursor::new(body);
-    fields.skip(48)?;
-    let end_of_file = fields.u64_le()?;
+    // The fixed part and when it was created and read last.
+    fields.skip(24)?;
+    let written = fields.u64_le()?;
+    // When its metadata changed, and what it is allocated.
+    fields.skip(16)?;
+    let length = fields.u64_le()?;
     // The attributes and the reserved word.
     fields.skip(8)?;
-    Ok((FileId::take(&mut fields)?, end_of_file))
+    Ok((FileId::take(&mut fields)?, Stamp { length, written }))
 }
 
 /// A `WRITE` request putting `data` at `offset` of `id`.
@@ -423,8 +439,16 @@ mod tests {
             ("orders.edi", FILE_OPEN, FILE_DELETE_ON_CLOSE)
         );
         let id = FileId::of(42);
-        let (created_id, len) = created(&create_response(id, 7)).expect("created");
-        assert_eq!((created_id, len), (id, 7));
+        let stamp = Stamp {
+            length: 7,
+            written: 9,
+        };
+        let opened = created(&create_response(id, stamp)).expect("created");
+        assert_eq!(opened, (id, stamp));
+        let opened = open_to_remove("orders.edi").expect("request");
+        let (name, disp, options) = create_fields(&opened).expect("create");
+        assert_eq!((name.as_str(), disp, options), ("orders.edi", FILE_OPEN, 0));
+        assert_eq!(removal_id(&removal_request(id)).expect("removal"), Some(id));
         let request = write_request(id, 8, b"\0\xff").expect("request");
         let (wid, off, data) = write_fields(&request).expect("write");
         assert_eq!((wid, off, data), (id, 8, &b"\0\xff"[..]));

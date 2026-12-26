@@ -235,7 +235,7 @@ impl Session {
             wire::WRITE => self.on_write(request),
             wire::READ => self.on_read(request),
             wire::CLOSE => self.on_close(request),
-            wire::SET_INFO => self.on_rename(request),
+            wire::SET_INFO => self.on_set_info(request),
             wire::QUERY_DIRECTORY => self.on_query(request),
             wire::TREE_DISCONNECT => {
                 self.answer(request, wire::STATUS_SUCCESS, vec![4, 0, 0, 0])?;
@@ -269,7 +269,7 @@ impl Session {
         let id = FileId::of(self.next_handle);
         // One session never opens 2^64 files.
         self.next_handle = self.next_handle.wrapping_add(1);
-        let length = self.files.get(&name).map_or_default(Vec::len) as u64;
+        let stamp = self.stamp(&name);
         self.handles.insert(
             id.0,
             Open {
@@ -281,7 +281,7 @@ impl Session {
         self.answer(
             request,
             wire::STATUS_SUCCESS,
-            message::create_response(id, length),
+            message::create_response(id, stamp),
         )?;
         if directory {
             Ok(None)
@@ -346,11 +346,8 @@ impl Session {
 
     fn on_query(&mut self, request: &Message) -> Result<Option<Event>> {
         directory::id(&request.body)?;
-        let listed: Vec<_> = (self.files.iter())
-            .map(|(name, bytes)| {
-                let (length, written) = (bytes.len() as u64, self.written.at(name));
-                (name.clone(), Stamp { length, written })
-            })
+        let listed: Vec<_> = (self.files.keys())
+            .map(|name| (name.clone(), self.stamp(name)))
             .collect();
         if listed.is_empty() {
             self.answer(request, wire::STATUS_NO_MORE_FILES, Vec::new())?;
@@ -359,6 +356,14 @@ impl Session {
             self.answer(request, wire::STATUS_SUCCESS, body)?;
         }
         Ok(Some(Event::Listed))
+    }
+
+    /// What says the file `name` is unchanged.
+    fn stamp(&self, name: &str) -> Stamp {
+        Stamp {
+            length: self.files.get(name).map_or_default(Vec::len) as u64,
+            written: self.written.at(name),
+        }
     }
 
     fn answer(&mut self, request: &Message, status: u32, body: Vec<u8>) -> Result<()> {

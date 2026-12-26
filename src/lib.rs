@@ -295,8 +295,8 @@ impl Transport for SmbTransport {
     /// target ([`may_arrive`]), listed on the session kept for the server
     /// and share — set up on the first receive — and handed back unread:
     /// each body opens the file on its first read and reads it a `READ` at
-    /// a time as the runtime asks; `Accepted` removes it (opened with
-    /// delete-on-close, and closed) unless the transport was told to leave
+    /// a time as the runtime asks; `Accepted` removes it, the file
+    /// that was read and none put in its place since, unless the transport was told to leave
     /// files, `Refused` leaves it and it is not listed again while its
     /// `EndOfFile` and `LastWriteTime` stay as they were, `Failed` leaves it
     /// for the next receive.
@@ -658,6 +658,37 @@ mod tests {
             "the failed read removed nothing: {events:?}"
         );
         assert!(session.files().is_empty(), "removed once accepted");
+    }
+
+    /// Until 2026-12-25 a file was removed by its name alone, so one put in
+    /// place of the one read, before that one was accepted, went unread.
+    #[test]
+    fn a_file_put_in_place_of_the_one_read_is_left_and_arrives_itself() {
+        let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let receiver = std::thread::spawn(move || {
+            let near = SmbTransport::new(address, session::SHARE).timing_out_after(secs(2));
+            let first = transport::arrived::one_arrival(near.receive()?, "listed")?;
+            let (_, mut body, acknowledgement) = first.into_parts();
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut body, &mut read).expect("reading");
+            drop(body);
+            // As long as the first: its length alone would not tell them apart.
+            near.send("1.bin", b"later")?;
+            acknowledgement.acknowledge(transport::Verdict::Accepted)?;
+            let later = transport::arrived::one_arrival(near.receive()?, "the later")?;
+            Ok::<_, TransportError>((read, later.taken()?.bytes, near.receive()?.len()))
+        });
+        let files = BTreeMap::from([("1.bin".to_string(), b"first".to_vec())]);
+        let mut session = far_end
+            .accept_one(&listener)
+            .expect("accepting")
+            .with_files(files);
+        while session.next_event().expect("event").is_some() {}
+        let (read, later, after) = receiver.join().expect("thread").expect("receiving");
+        assert_eq!(read, b"first");
+        assert_eq!(later, b"later", "left where it lies, and received itself");
+        assert_eq!(after, 0, "removed once accepted");
     }
 
     #[test]
