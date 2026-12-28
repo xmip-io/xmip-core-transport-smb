@@ -1,8 +1,9 @@
 //! What this crate's tests log on with: a stand-in for ntlm's presenter,
 //! which a technology's tests never link (ADR-0068, amendment 2026-12-04),
 //! saying the two tokens a logon with a password says — a NEGOTIATE, then
-//! an AUTHENTICATE carrying the `NTLMv2` response — through the estate's one
-//! arithmetic (`ntlm::response`). What ntlm's presenter says, its MIC and
+//! an AUTHENTICATE carrying the `NTLMv2` response — and the
+//! session key it agreed, through the estate's one arithmetic
+//! (`ntlm::response`). What ntlm's presenter says, its MIC and
 //! its key exchange among it, is its own module's to test against MS-NLMP's
 //! worked example and its gate; the two meet where the build links them,
 //! the estate's far-end tests (`.src/test/service/far_ends/secured.rs`).
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use authenticate::AuthenticateError;
 use authenticate::present::{Identity, Presenter, unpresented};
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
-use ntlm::response::{nt_hash, nt_response, response_key};
+use ntlm::response::{exported_key, nt_hash, nt_response, response_key};
 use ntlm::{Authenticate, Challenge, ClientChallenge, Negotiate};
 use transport::{
     Channel, Configured as _, Exchange, Form, Presented, Presenting, Said, Secured, Step,
@@ -101,6 +102,7 @@ impl Presenter for Ntlm {
             user: user.to_string(),
             password: Some(password),
             negotiated: false,
+            agreed: None,
         }))
     }
 }
@@ -111,6 +113,7 @@ struct LoggingOn {
     user: String,
     password: Option<String>,
     negotiated: bool,
+    agreed: Option<[u8; 16]>,
 }
 
 impl Exchange for LoggingOn {
@@ -129,6 +132,13 @@ impl Exchange for LoggingOn {
             &password,
             offered.server_challenge,
         );
+        let key = response_key(&nt_hash(&password), &self.user, &self.domain);
+        let (proof, _) = made.ntlmv2()?;
+        self.agreed = Some(exported_key(&key, proof, &made)?);
         Ok(Step::Send(Said::new(made.to_bytes())))
+    }
+
+    fn session_key(&self) -> Option<&[u8]> {
+        self.agreed.as_ref().map(<[u8; 16]>::as_slice)
     }
 }

@@ -20,6 +20,7 @@ use transport::claim::{Claimant, Placing};
 use transport::error::Result;
 
 use crate::client::Client;
+use crate::site::renamed;
 
 impl Client {
     /// `outgoing`'s body put in place as `name` on the share: written
@@ -66,10 +67,7 @@ impl Placing for Beside<'_, '_, '_> {
     /// Opened, renamed over the target and closed, the close the last
     /// step: Xmip's own far end hands the file up as it is closed.
     fn replace(&mut self, written: &str, target: &str) -> Result<()> {
-        let (id, _) = self.client.open(written)?;
-        let renamed = self.client.rename(id, target);
-        let closed = self.client.close(id);
-        renamed.and(closed)
+        renamed(self.client.rename(written, target, true)?)
     }
 
     fn discard(&mut self, written: &str) {
@@ -161,8 +159,9 @@ mod tests {
         let far_end = SmbTransport::new("127.0.0.1:0", SHARE).timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
-            (SmbTransport::new(address, SHARE).timing_out_after(secs(2)))
-                .receive()?
+            let near = SmbTransport::new(address, SHARE).timing_out_after(secs(2));
+            assert_eq!(near.receive()?.len(), 0, "found, and taken once unchanged");
+            near.receive()?
                 .into_iter()
                 .map(Arrived::taken)
                 .collect::<transport::error::Result<Vec<_>>>()

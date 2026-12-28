@@ -10,15 +10,16 @@
 //!
 //! SMB is the file share every Windows network already has, and a folder
 //! on one is a drop box a Party writes into and an integrator reads out
-//! of. What is spoken here is SMB2, dialect 2.0.2, over TCP on port 445
+//! of. What is spoken here is SMB2 and SMB 3, the latest dialect both ends
+//! speak from 2.0.2 to 3.1.1 ([`signing::DIALECTS`]), over TCP on port 445
 //! (`wire.rs`): `NEGOTIATE`, `SESSION_SETUP` with the three `NTLMSSP`
 //! messages as `xmip-core-library-ntlm` lays them out, `TREE_CONNECT` to one
 //! share, then `CREATE`, `WRITE`, `READ`,
 //! `CLOSE` and `QUERY_DIRECTORY` over one file (`message.rs`). A Receive
 //! Location lists the share and hands each file back unread, read a `READ`
 //! at a time as the runtime asks and removed only when its receive cycle
-//! accepted it ([`connection`]); a refused file is left where it lies and
-//! not received again while it is unchanged, and a file a send is still
+//! accepted it ([`connection`]); a refused file goes back under its name and
+//! is not received again while it is unchanged, and a file a send is still
 //! writing is passed over. A Send Location writes each Message's file
 //! beside its target and renames it into place once whole and kept
 //! ([`placing`]; ADR-0024, amendment 2026-12-05), named as the file family
@@ -37,15 +38,18 @@
 //! clause 3, amendment 2026-12-04), its secret read as each session is set
 //! up: the NEGOTIATE, then the AUTHENTICATE answering the server's
 //! CHALLENGE, which this crate frames in the session setup ([`client`]) and
-//! computes nothing of. Its far end checks a logon ([`logon`]). Message
-//! signing is left off, so a server that requires it refuses, and this
-//! transport says so.
+//! computes nothing of. Its far end checks a logon ([`logon`]).
 //!
-//! SMB has artifacts and its byte-range and share-mode locks, but a whole
-//! file taken and removed needs none of them, so [`Transport::claims`]
-//! answers [`NoNativeClaim`], ADR-0024 clause 5: a producer writes to a
-//! temporary name and renames, as this crate's Send Location does, or a
-//! Location waits for a listing to stop changing.
+//! **Signed.** Every message of a session a user is named for is signed,
+//! both ways, under the key that logon agreed ([`signing`]), and one that
+//! comes unsigned or changed is refused; so is a server that admits the user
+//! as a guest, whose session cannot be signed. A guest's own session is not.
+//!
+//! A file is taken once two listings found it alike, by one node, as the
+//! file family takes one (`transport::claim`; ADR-0024 clause 5): claimed by
+//! a rename made holding its turn ([`site`]). A Location told to leave what
+//! it accepts (`transport::LEAVE_IN_PLACE`) renames and removes nothing, and
+//! receives each file once while it lies unchanged.
 //!
 //! The origin URI carries what the server knew: `smb://server/share/name`.
 //! A Send Location names the empty target, its server and share; a test or
@@ -71,6 +75,10 @@ pub mod placing;
 #[cfg(feature = "default")]
 pub mod session;
 #[cfg(feature = "default")]
+pub mod signing;
+#[cfg(feature = "default")]
+pub mod site;
+#[cfg(feature = "default")]
 pub mod wire;
 
 #[cfg(test)]
@@ -90,7 +98,7 @@ use net::Target;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
-use transport::claim::{Claimant, may_arrive};
+use transport::claim::{Claimant, Claiming, Site, Sited};
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
@@ -101,8 +109,8 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 use transport::{ArrivalIdentity, file_name::Naming, socket, taken::Taken};
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Channel, Configured, Directions, Form, Frame, NoNativeClaim, NodeStart, Pool, Refused,
-    ResourceClaim, Transport,
+    Arrived, Channel, Configured, Directions, Form, Frame, NodeStart, Pool, ResourceClaim,
+    Transport,
 };
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
@@ -118,9 +126,11 @@ pub struct SmbTransport {
     share: String,
     /// How a send names the file it writes: its Location's `name` pattern.
     naming: Naming,
-    /// Who a send's file beside its target names: the node once it is
-    /// given one ([`Configured::on_node`]), this process before.
-    claimant: Claimant,
+    /// What its receive claimed and what lies refused or left, claimed as
+    /// the node once it is given one ([`Configured::on_node`]), as this
+    /// process before; a send's file beside its target names the same.
+    /// Cloned, the transport shares it.
+    claiming: Claiming<Stamp>,
     /// The domain and the user its settings name: the Location's own
     /// secret's, `DOMAIN\user`, or a guest's.
     domain: String,
@@ -129,15 +139,14 @@ pub struct SmbTransport {
     presenting: Option<transport::Presenting>,
     /// The one login a far end admits, where it is given one.
     admitted: Option<transport::Login>,
-    delete_after_retrieve: bool,
+    /// The latest dialect a far end agrees to.
+    latest: u16,
+    /// Whether it leaves what it accepts in place, claiming nothing.
+    leaving: bool,
     timeout: Option<Duration>,
     /// The sessions a send writes on and a receive reads on, set up once per
     /// server and share and kept, shared with what a receive handed back.
     sessions: Pool<Connection>,
-    /// The files this Location refused and left where they lie, each with
-    /// its stamp; the node process's, so a node started again receives
-    /// them once more. Cloned, the transport shares it.
-    refused: Refused<String, Stamp>,
 }
 
 #[cfg(feature = "default")]
@@ -151,15 +160,15 @@ impl SmbTransport {
             server: server.into(),
             share: share.into(),
             naming: Naming::default(),
-            claimant: Claimant::process(),
+            claiming: Claiming::new(Claimant::process()),
             domain: "WORKGROUP".to_string(),
             user: "xmip".to_string(),
             presenting: None,
             admitted: None,
-            delete_after_retrieve: true,
+            latest: signing::LATEST,
+            leaving: false,
             timeout: None,
             sessions: Pool::new(),
-            refused: Refused::default(),
         }
     }
 
@@ -170,10 +179,19 @@ impl SmbTransport {
         self
     }
 
-    /// Leave accepted files in place rather than removing them.
+    /// As a far end, agree to no dialect later than `dialect`, as an older
+    /// server does; 3.1.1 is the latest there is.
+    #[must_use]
+    pub const fn speaking_up_to(mut self, dialect: u16) -> Self {
+        self.latest = dialect;
+        self
+    }
+
+    /// Leave accepted files in place rather than claiming and removing
+    /// them.
     #[must_use]
     pub const fn leaving_files(mut self) -> Self {
-        self.delete_after_retrieve = false;
+        self.leaving = true;
         self
     }
 
@@ -189,6 +207,15 @@ impl SmbTransport {
     /// Where the server could not be reached or refused.
     pub fn connect(&self) -> Result<Client> {
         self.connect_to(&self.server, &self.share)
+    }
+
+    /// The session kept for this Location's own server and share.
+    fn on_own_share<T>(&self, act: impl FnMut(&mut Connection) -> Result<T>) -> Result<T> {
+        self.sessions.exchange(
+            &format!("{}/{}", self.server, self.share),
+            || Ok(Connection::new(self.connect()?, self.leaving)),
+            act,
+        )
     }
 
     /// Connect to `share` on `server`, the identity it is handed read now:
@@ -246,7 +273,7 @@ impl SmbTransport {
     /// # Errors
     /// Where the connection could not be accepted, or the logon was refused.
     pub fn accept_one(&self, listener: &TcpListener) -> Result<Session> {
-        Session::accept(listener, self.admitted.as_ref(), self.timeout)
+        Session::accept(listener, self.latest, self.admitted.as_ref(), self.timeout)
     }
 
     /// Where a target names the server, share and file itself —
@@ -291,40 +318,42 @@ impl Transport for SmbTransport {
         transport::Waiting::Polled("a receive lists the share and returns")
     }
 
-    /// Every file on the share but one a send is still writing beside its
-    /// target ([`may_arrive`]), listed on the session kept for the server
-    /// and share — set up on the first receive — and handed back unread:
-    /// each body opens the file on its first read and reads it a `READ` at
-    /// a time as the runtime asks; `Accepted` removes it, the file
-    /// that was read and none put in its place since, unless the transport was told to leave
-    /// files, `Refused` leaves it and it is not listed again while its
-    /// `EndOfFile` and `LastWriteTime` stay as they were, `Failed` leaves it
-    /// for the next receive.
+    /// Every file on the share that is finished, not refused as it lies, and
+    /// won, listed and claimed on the session kept for the server and share,
+    /// set up on the first receive, and handed back unread: each body opens
+    /// the claimed file on its first read and reads it a `READ` at a time as
+    /// the runtime asks. `Accepted` removes it, `Refused` renames it back
+    /// and remembers it, `Failed` renames it back for the next receive. Told
+    /// to leave files, it takes each as it lies, once while it is unchanged.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        self.sessions.exchange(
-            &format!("{}/{}", self.server, self.share),
-            || self.connect().map(Connection::new),
-            |connection| {
-                let mut listed = connection.with(|client| client.list("*"))?;
-                listed.retain(|(name, _)| may_arrive(name));
-                let listed = self
-                    .refused
-                    .sift(listed, |(name, _)| name, |(_, stamp)| Some(*stamp));
-                Ok(listed
-                    .into_iter()
-                    .take(most)
-                    .map(|listed| {
-                        let origin = format!("smb://{}/{}/{}", self.server, self.share, listed.0);
-                        let remove = self.delete_after_retrieve;
-                        connection.arrival(origin, listed, remove, &self.refused)
+        let from = |name: &str| format!("smb://{}/{}/{name}", self.server, self.share);
+        self.on_own_share(|connection| {
+            if self.leaving {
+                let left = self.claiming.take_as_it_lies(&*connection, most)?;
+                return Ok((left.into_iter())
+                    .map(|(name, stamp)| {
+                        let told = self.claiming.leaving(name.clone(), stamp);
+                        connection.left(&from(&name), name, stamp, told)
                     })
-                    .collect())
-            },
-        )
+                    .collect());
+            }
+            let taken = self.claiming.take(&*connection, most)?;
+            Ok((taken.into_iter())
+                .map(|taken| {
+                    let (site, claimed) = (connection.clone(), taken.claimed.clone());
+                    let told = self.claiming.acknowledgement(site, claimed);
+                    connection.claimed(from(&taken.dropped), taken, told)
+                })
+                .collect())
+        })
     }
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Streamed("each WRITE carries the next piece of the body as it is read")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Streamed("each READ asks for the next piece of the file")
     }
 
     /// The file put in place on the session kept for the server and share,
@@ -335,10 +364,16 @@ impl Transport for SmbTransport {
         let (server, share, path) = self.resolve(target)?;
         let place = format!("{server}/{share}");
         let name = self.naming.placed(&outgoing, path, "", &place)?;
+        let claimant = self.claiming.claimant();
         self.sessions.exchange(
             &place,
-            || self.connect_to(server, share).map(Connection::new),
-            |connection| connection.with(|client| client.place(&self.claimant, &name, &outgoing)),
+            || {
+                Ok(Connection::new(
+                    self.connect_to(server, share)?,
+                    self.leaving,
+                ))
+            },
+            |connection| connection.with(|client| client.place(claimant, &name, &outgoing)),
         )
     }
 
@@ -346,8 +381,27 @@ impl Transport for SmbTransport {
         Some("the file is written beside its target and renamed into place once kept")
     }
 
+    /// The files a listing left where they lie ([`Claiming::turned_away`]).
+    fn turned_away(&self) -> transport::Turned {
+        self.claiming.turned_away()
+    }
+
+    /// The file family's claim, in SMB2's words ([`site`]).
     fn claims(&self) -> Option<&dyn ResourceClaim> {
-        Some(&NoNativeClaim)
+        Some(self)
+    }
+}
+
+#[cfg(feature = "default")]
+impl Sited for SmbTransport {
+    type Stamp = Stamp;
+
+    fn claiming(&self) -> &Claiming<Stamp> {
+        &self.claiming
+    }
+
+    fn with_site<T>(&self, act: &mut dyn FnMut(Site<'_, Stamp>) -> Result<T>) -> Result<T> {
+        self.on_own_share(|connection| act(&*connection))
     }
 }
 
@@ -376,7 +430,7 @@ impl Configured for SmbTransport {
         if let Some(user) = settings.optional_text("user") {
             transport.user = user.to_string();
         }
-        if settings.optional_boolean("leave_files") == Some(true) {
+        if settings.optional_boolean(transport::LEAVE_IN_PLACE.name) == Some(true) {
             transport = transport.leaving_files();
         }
         Ok(transport)
@@ -397,10 +451,11 @@ impl Configured for SmbTransport {
         Ok(self)
     }
 
-    /// The node a send's file beside its target names, as the file family
-    /// names it (`transport::claim::Claimant::of`).
+    /// Claims made, and a send's file beside its target named, as `node`,
+    /// its node and that start of it; what the node's earlier starts still
+    /// hold on the share goes back at the first receive that reaches it.
     fn on_node(mut self, node: &NodeStart) -> Result<Self> {
-        self.claimant = Claimant::of(node);
+        self.claiming = Claiming::recovering(Claimant::of(node));
         Ok(self)
     }
 }
@@ -450,11 +505,19 @@ mod tests {
     use std::assert_matches;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use transport::claim::{MARK, claim_of};
     use transport::payload::edge_payloads;
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    /// What `near` takes of the share: found by one receive, and taken by
+    /// the next, unchanged.
+    fn received(near: &SmbTransport) -> Vec<Arrived> {
+        assert_eq!(near.receive().expect("listed").len(), 0, "found first");
+        near.receive().expect("listed")
     }
 
     #[test]
@@ -464,7 +527,7 @@ mod tests {
         let given = [
             given("share", "inbox"),
             given("domain", "PARTY"),
-            ("leave_files".to_string(), Given::Boolean(true)),
+            ("leave_in_place".to_string(), Given::Boolean(true)),
             given("timeout", "2s"),
         ];
         let built = SmbTransport::open("server:445", Applies::Receive, &given).expect("configured");
@@ -480,12 +543,12 @@ mod tests {
         assert_eq!(built.named(Some("PARTY-X\\orders")), "PARTY-X\\orders");
         assert_eq!(built.named(Some("orders")), "PARTY\\orders");
         assert_eq!(built.named(None), "PARTY\\xmip");
-        assert!(!built.delete_after_retrieve);
+        assert!(built.leaving);
         assert_eq!(built.timeout, Some(secs(2)));
         let Err(refused) = SmbTransport::open("server:445", Applies::Send, &given) else {
             panic!("a Send Location removes nothing");
         };
-        assert!(refused.message.contains("\"leave_files\""), "{refused}");
+        assert!(refused.message.contains("\"leave_in_place\""), "{refused}");
     }
 
     #[test]
@@ -574,16 +637,13 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
             // Two transports, so two sessions: each keeps its own.
-            let first = SmbTransport::new(address.clone(), session::SHARE)
-                .timing_out_after(secs(2))
-                .receive()?
+            let near = SmbTransport::new(address.clone(), session::SHARE);
+            let first = received(&near.timing_out_after(secs(2)))
                 .into_iter()
                 .map(Arrived::taken)
                 .collect::<Result<Vec<_>>>()?;
-            let again = SmbTransport::new(address, session::SHARE)
-                .leaving_files()
-                .timing_out_after(secs(2))
-                .receive()?
+            let near = SmbTransport::new(address, session::SHARE).leaving_files();
+            let again = received(&near.timing_out_after(secs(2)))
                 .into_iter()
                 .inspect(|arrival| assert!(arrival.source_record().is_some()))
                 .map(Arrived::taken)
@@ -602,8 +662,11 @@ mod tests {
         while let Some(event) = session.next_event().expect("event") {
             events.push(event);
         }
-        assert!(events.contains(&Event::Read("1.edi".to_string())));
-        assert!(events.contains(&Event::Removed("1.edi".to_string())));
+        // Each under the name it was claimed by, never the one it was
+        // dropped with.
+        let claimed = |name: &String| name.starts_with(&format!("1.edi{MARK}"));
+        assert!((events.iter()).any(|e| matches!(e, Event::Read(name) if claimed(name))));
+        assert!((events.iter()).any(|e| matches!(e, Event::Removed(name) if claimed(name))));
         assert!(session.files().is_empty(), "removed after read");
         let mut session = far_end
             .accept_one(&listener)
@@ -627,16 +690,16 @@ mod tests {
         let expected = long.clone();
         let receiver = std::thread::spawn(move || {
             let near = SmbTransport::new(address, session::SHARE).timing_out_after(secs(2));
-            let first = transport::arrived::one_arrival(near.receive()?, "listed")?;
+            let first = transport::arrived::one_arrival(received(&near), "taken")?;
             assert!(first.defers());
             let (_, mut body, acknowledgement) = first.into_parts();
             let mut read = Vec::new();
             std::io::Read::read_to_end(&mut body, &mut read).expect("reading");
             drop(body);
             acknowledgement.acknowledge(transport::Verdict::Failed)?;
-            let again = transport::arrived::one_arrival(near.receive()?, "listed again")?;
+            let again = transport::arrived::one_arrival(received(&near), "taken again")?;
             let taken = again.taken()?;
-            Ok::<_, TransportError>((read, taken, near.receive()?.len()))
+            Ok::<_, TransportError>((read, taken, received(&near).len()))
         });
         let files = BTreeMap::from([("1.bin".to_string(), long)]);
         let mut session = far_end
@@ -651,24 +714,25 @@ mod tests {
         assert_eq!(read, expected, "read in chunks to its end");
         assert_eq!(taken.bytes, expected);
         assert_eq!(after, 0, "accepted, so not listed again");
-        let removed = Event::Removed("1.bin".to_string());
+        let under_its_name =
+            |event: &&Event| matches!(event, Event::Removed(name) if claim_of(name).is_some());
         assert_eq!(
-            events.iter().filter(|event| **event == removed).count(),
+            events.iter().filter(under_its_name).count(),
             1,
             "the failed read removed nothing: {events:?}"
         );
         assert!(session.files().is_empty(), "removed once accepted");
     }
 
-    /// Until 2026-12-25 a file was removed by its name alone, so one put in
-    /// place of the one read, before that one was accepted, went unread.
+    /// A file put in place of the one read, before that one was accepted, is
+    /// another file: it is not removed with it.
     #[test]
     fn a_file_put_in_place_of_the_one_read_is_left_and_arrives_itself() {
         let far_end = SmbTransport::new("127.0.0.1:0", session::SHARE).timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
             let near = SmbTransport::new(address, session::SHARE).timing_out_after(secs(2));
-            let first = transport::arrived::one_arrival(near.receive()?, "listed")?;
+            let first = transport::arrived::one_arrival(received(&near), "taken")?;
             let (_, mut body, acknowledgement) = first.into_parts();
             let mut read = Vec::new();
             std::io::Read::read_to_end(&mut body, &mut read).expect("reading");
@@ -676,8 +740,8 @@ mod tests {
             // As long as the first: its length alone would not tell them apart.
             near.send("1.bin", b"later")?;
             acknowledgement.acknowledge(transport::Verdict::Accepted)?;
-            let later = transport::arrived::one_arrival(near.receive()?, "the later")?;
-            Ok::<_, TransportError>((read, later.taken()?.bytes, near.receive()?.len()))
+            let later = transport::arrived::one_arrival(received(&near), "the later")?;
+            Ok::<_, TransportError>((read, later.taken()?.bytes, received(&near).len()))
         });
         let files = BTreeMap::from([("1.bin".to_string(), b"first".to_vec())]);
         let mut session = far_end
@@ -697,18 +761,18 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
             let near = SmbTransport::new(address, session::SHARE).timing_out_after(secs(2));
-            let first = transport::arrived::one_arrival(near.receive()?, "listed")?;
+            let first = transport::arrived::one_arrival(received(&near), "taken")?;
             first.refused(transport::Refusal::Forbidden)?;
-            let unchanged = near.receive()?.len();
+            let unchanged = received(&near).len();
             near.send("1.bin", b"written again")?;
-            let again = transport::arrived::one_arrival(near.receive()?, "written again")?;
+            let again = transport::arrived::one_arrival(received(&near), "written again")?;
             let (_, mut body, acknowledgement) = again.into_parts();
             let mut read = Vec::new();
             std::io::Read::read_to_end(&mut body, &mut read).expect("reading");
             drop(body);
             acknowledgement
                 .acknowledge(transport::Verdict::Refused(transport::Refusal::Forbidden))?;
-            Ok::<_, TransportError>((unchanged, read, near.receive()?.len()))
+            Ok::<_, TransportError>((unchanged, read, received(&near).len()))
         });
         let files = BTreeMap::from([("1.bin".to_string(), b"refused".to_vec())]);
         let mut session = far_end
@@ -723,12 +787,9 @@ mod tests {
         assert_eq!(unchanged, 0, "the refused file lies there unchanged");
         assert_eq!(read, b"written again", "written again, a new arrival");
         assert_eq!(after, 0, "refused again, and unchanged since");
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, Event::Removed(_))),
-            "{events:?}"
-        );
+        let of_a_file =
+            |event: &Event| matches!(event, Event::Removed(name) if claim_of(name).is_some());
+        assert!(!events.iter().any(of_a_file), "{events:?}");
         assert_eq!(
             session
                 .files()

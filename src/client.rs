@@ -1,5 +1,5 @@
-//! Xmip's side of one connection to an SMB2 server: negotiate the 2.0.2
-//! dialect, set up a session with the `NTLMSSP` tokens, connect the tree,
+//! Xmip's side of one connection to an SMB2 server: agree the latest
+//! dialect both speak, 2.0.2 to 3.1.1, set up a session with the `NTLMSSP` tokens, connect the tree,
 //! then create, write, read, rename, remove, close and list files on the
 //! share.
 //!
@@ -8,25 +8,36 @@
 //! its AUTHENTICATE answering the server's CHALLENGE (ADR-0019 clause 3,
 //! amendment 2026-12-04) — or a guest's, the names alone, laid out by
 //! `xmip-core-library-ntlm`. This crate frames the tokens and computes
-//! nothing of a logon. Messages are not signed, so a server that requires
-//! signing refuses.
+//! nothing of a logon.
+//!
+//! An identity's session is signed, always, both ways (`crate::signing`),
+//! under the key its presenter agreed ([`Exchange::session_key`]): from the
+//! server's word that the logon holds, a message with no signature or a wrong
+//! one is refused. A server that admits it as a guest or as nobody, whose
+//! session has no key, is refused; only a guest's own session goes unsigned.
+//! What was negotiated below 3.1.1, whose key covers it, is confirmed under
+//! signature (`FSCTL_VALIDATE_NEGOTIATE_INFO`), so nobody between the two
+//! chose the dialect.
+
+mod answer;
+mod kept;
 
 use std::io::BufReader;
 use std::net::TcpStream;
 use std::time::Duration;
 
 use transport::error::{Result, TransportError, protocol_error};
-use transport::pool::{Pooled, alive};
-use transport::{Exchange, Said, Step, socket};
+use transport::{Exchange, socket};
 
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
 use ntlm::{Authenticate, Challenge, Negotiate};
 
+pub use self::answer::status_error;
+use self::answer::{answer_to, signable, token};
 use crate::directory::{self, Listed, Stamp};
-use crate::message::{self, FileId};
-use crate::wire::{self, Message};
-
-mod removing;
+use crate::message::{self, Agreed, FileId, Limits, Offer};
+use crate::signing::{LATEST, Protection};
+use crate::wire::{self, Message, Received};
 
 /// The largest read or write in one message, well within the negotiated
 /// message ceiling.
@@ -75,11 +86,17 @@ pub struct Client {
     session_id: u64,
     tree_id: u32,
     next_message_id: u64,
-    read_limit: u32,
-    write_limit: u32,
+    limits: Limits,
+    /// What this end said of itself as it negotiated.
+    offer: Offer,
+    /// How its messages are signed and checked.
+    protection: Protection,
     /// Files a body let go of before its end: closed before the next
     /// request, so letting go never waits on the server.
     let_go: Vec<FileId>,
+    /// The files the last listing named in no whole UTF-16, as far as each
+    /// reads.
+    pub(crate) passed_over: Vec<String>,
 }
 
 impl Client {
@@ -97,36 +114,79 @@ impl Client {
     ) -> Result<Self> {
         let stream = socket::connect_tcp(server, timeout)?;
         let (reader, writer) = socket::split(stream)?;
+        let security = match &logon {
+            Logon::Presented(_) => message::SIGNING_REQUIRED,
+            Logon::Guest { .. } => message::SIGNING_ENABLED,
+        };
         let mut client = Self {
             reader,
             writer,
             session_id: 0,
             tree_id: 0,
             next_message_id: 0,
-            read_limit: WANT,
-            write_limit: WANT,
+            limits: Limits {
+                listing: WANT,
+                read: WANT,
+                write: WANT,
+            },
+            offer: Offer {
+                client: codec::random::array(),
+                security,
+            },
+            protection: Protection::opening(),
             let_go: Vec::new(),
+            passed_over: Vec::new(),
         };
-        client.negotiate()?;
-        client.session_setup(logon)?;
+        let agreed = client.negotiate()?;
+        client.session_setup(logon, agreed.dialect)?;
         client.tree_connect(share)?;
+        if client.protection.signs() && agreed.dialect != LATEST {
+            client.confirm(&agreed)?;
+        }
         Ok(client)
     }
 
-    fn negotiate(&mut self) -> Result<()> {
-        let response = self.call(wire::NEGOTIATE, message::negotiate_request())?;
-        (self.read_limit, self.write_limit) = message::limits(&response.body)?;
+    fn negotiate(&mut self) -> Result<Agreed> {
+        let request = message::negotiate_request(&self.offer);
+        let response = self.call(wire::NEGOTIATE, request)?;
+        let agreed = message::agreed(&response.body)?;
+        self.limits = agreed.limits;
+        Ok(agreed)
+    }
+
+    /// Have the server say again, signed, what was negotiated before anything
+    /// was (MS-SMB2 section 3.2.5.5). One that knows no such control says so
+    /// signed, which is the server's own word too.
+    fn confirm(&mut self, agreed: &Agreed) -> Result<()> {
+        let request = message::validate_request(&self.offer)?;
+        let answer = self.asked(wire::IOCTL, request)?;
+        if answer.status == wire::STATUS_SUCCESS
+            && message::validated(&answer.body)? != agreed.confirmation
+        {
+            return Err(protocol_error(
+                "the server negotiated something else than what arrived: it was changed on its way",
+            ));
+        }
         Ok(())
     }
 
     /// The two legs of the session setup, carrying `logon`'s tokens.
-    fn session_setup(&mut self, logon: Logon) -> Result<()> {
+    fn session_setup(&mut self, logon: Logon, dialect: u16) -> Result<()> {
         match logon {
             Logon::Presented(mut presentation) => {
                 let negotiate = token(presentation.step(&[])?)?;
                 let challenge = self.offered(negotiate.bytes())?;
                 let authenticate = token(presentation.step(&challenge)?)?;
-                self.logged_on(authenticate.bytes())
+                let answer = self.logged_on(authenticate.bytes())?;
+                signable(message::session_flags(&answer.message.body)?)?;
+                let agreed = presentation.session_key().ok_or_else(|| {
+                    TransportError::permanent(
+                        "the logon agreed no session key, which SMB signs its messages by",
+                    )
+                })?;
+                self.protection.sign_by(dialect, agreed);
+                // The server's word that the logon holds is the first one signed.
+                self.protection.take(answer).map(drop)
             }
             Logon::Guest { domain, user } => {
                 let challenge = self.offered(&Negotiate::new(GUEST).to_bytes())?;
@@ -138,7 +198,9 @@ impl Client {
                     flags: GUEST & offered.flags,
                     ..Authenticate::default()
                 };
-                self.logged_on(&names.to_bytes())
+                self.logged_on(&names.to_bytes())?;
+                self.protection.sign_nothing();
+                Ok(())
             }
         }
     }
@@ -146,7 +208,7 @@ impl Client {
     /// The first leg: `negotiate` goes, and the server's CHALLENGE comes
     /// back as it came, with the session it opened.
     fn offered(&mut self, negotiate: &[u8]) -> Result<Vec<u8>> {
-        let setup = message::session_setup_request(negotiate)?;
+        let setup = message::session_setup_request(negotiate, self.offer.security)?;
         let request = Message::request(wire::SESSION_SETUP, self.take_id(), setup);
         let challenge = self.exchange(&request)?;
         if challenge.status != wire::STATUS_MORE_PROCESSING {
@@ -156,17 +218,19 @@ impl Client {
         Ok(message::session_token(&challenge.body)?.to_vec())
     }
 
-    /// The second leg: `authenticate` goes, and the server says whether the
-    /// logon holds.
-    fn logged_on(&mut self, authenticate: &[u8]) -> Result<()> {
-        let answer = self.call(
-            wire::SESSION_SETUP,
-            message::session_setup_request(authenticate)?,
-        )?;
-        if answer.status != wire::STATUS_SUCCESS {
-            return Err(status_error("the logon", answer.status));
+    /// The second leg: `authenticate` goes, and the server says that the
+    /// logon holds: its answer as it came, whose signature is made under the
+    /// key this leg agreed.
+    fn logged_on(&mut self, authenticate: &[u8]) -> Result<Received> {
+        let setup = message::session_setup_request(authenticate, self.offer.security)?;
+        let mut request = Message::request(wire::SESSION_SETUP, self.take_id(), setup);
+        request.session_id = self.session_id;
+        self.protection.send(&request, &mut self.writer)?;
+        let answer = answer_to(request.message_id, &mut self.reader)?;
+        match answer.message.status {
+            wire::STATUS_SUCCESS => Ok(answer),
+            refused => Err(status_error("the logon", refused)),
         }
-        Ok(())
     }
 
     fn tree_connect(&mut self, share: &str) -> Result<()> {
@@ -193,17 +257,6 @@ impl Client {
         Ok(message::created(&self.call(wire::CREATE, request)?.body)?.0)
     }
 
-    /// `id` renamed to `target`, a name from the share's root, replacing a
-    /// file lying there (`SET_INFO` with `FileRenameInformation` and
-    /// `ReplaceIfExists`).
-    ///
-    /// # Errors
-    /// Where the server refused.
-    pub fn rename(&mut self, id: FileId, target: &str) -> Result<()> {
-        self.call(wire::SET_INFO, message::rename_request(id, target, true)?)?;
-        Ok(())
-    }
-
     /// Open the share's root directory.
     ///
     /// # Errors
@@ -220,17 +273,10 @@ impl Client {
     /// Where the server refused or wrote short.
     pub fn write_all(&mut self, id: FileId, outgoing: &transport::Outgoing<'_>) -> Result<()> {
         let mut offset = 0u64;
-        outgoing.pieces(self.write_limit as usize, |chunk| {
-            let request = message::write_request(id, offset, chunk)?;
-            let written = message::written(&self.call(wire::WRITE, request)?.body)? as usize;
-            if written != chunk.len() {
-                return Err(protocol_error(format!(
-                    "the server wrote {written} of {} bytes",
-                    chunk.len()
-                )));
-            }
+        outgoing.pieces(self.limits.write as usize, |chunk| {
+            self.write_at(id, offset, chunk)?;
             offset = offset
-                .checked_add(written as u64)
+                .checked_add(chunk.len() as u64)
                 .ok_or_else(|| protocol_error("a file past what an offset says"))?;
             Ok(())
         })?;
@@ -243,10 +289,8 @@ impl Client {
     /// # Errors
     /// Where the server refused.
     pub fn read_at(&mut self, id: FileId, offset: u64) -> Result<Option<Vec<u8>>> {
-        let answer = self.call(
-            wire::READ,
-            message::read_request(id, offset, self.read_limit),
-        )?;
+        let request = message::read_request(id, offset, self.limits.read);
+        let answer = self.call_allowing(wire::READ, request, wire::STATUS_END_OF_FILE)?;
         if answer.status == wire::STATUS_END_OF_FILE {
             return Ok(None);
         }
@@ -254,23 +298,39 @@ impl Client {
         Ok((!data.is_empty()).then_some(data))
     }
 
-    /// The files on the share, each with its stamp, `.` and `..` left out.
+    /// The files on the share, each with its stamp, its folders left out: as
+    /// many answers as it takes until the server says there are no more
+    /// files (MS-SMB2 section 3.2.4.17).
     ///
     /// # Errors
-    /// Where the server refused.
+    /// Where the server refused, or answered neither an entry nor the end.
     pub fn list(&mut self, pattern: &str) -> Result<Vec<Listed>> {
         let root = self.open_root()?;
-        let request = directory::request(root, pattern)?;
-        let answer =
-            self.call_allowing(wire::QUERY_DIRECTORY, request, wire::STATUS_NO_MORE_FILES)?;
-        self.close(root)?;
-        if answer.status == wire::STATUS_NO_MORE_FILES {
-            return Ok(Vec::new());
+        let listed = self.listed(root, pattern);
+        // Closed either way, so a listing that failed leaves no handle.
+        let closed = self.close(root);
+        listed.and_then(|listed| closed.map(|()| listed))
+    }
+
+    fn listed(&mut self, root: FileId, pattern: &str) -> Result<Vec<Listed>> {
+        self.passed_over.clear();
+        let mut files = Vec::new();
+        loop {
+            let request = directory::request(root, pattern, self.limits.listing)?;
+            let ended = wire::STATUS_NO_MORE_FILES;
+            let answer = self.call_allowing(wire::QUERY_DIRECTORY, request, ended)?;
+            if answer.status == ended {
+                return Ok(files);
+            }
+            let page = directory::names(&answer.body)?;
+            if page.entries == 0 {
+                return Err(protocol_error(
+                    "a listing that names nothing and does not say it ended",
+                ));
+            }
+            files.extend(page.files);
+            self.passed_over.extend(page.passed_over);
         }
-        Ok(directory::names(&answer.body)?
-            .into_iter()
-            .filter(|(name, _)| name != "." && name != "..")
-            .collect())
     }
 
     /// Close `id`.
@@ -302,6 +362,18 @@ impl Client {
     /// One message and its answer; a status other than success or `allow`
     /// is the error it names.
     fn call_allowing(&mut self, command: u16, body: Vec<u8>, allow: u32) -> Result<Message> {
+        let answer = self.asked(command, body)?;
+        if answer.status != allow {
+            answer.successful()?;
+        }
+        Ok(answer)
+    }
+
+    /// One message and its answer, whatever the server answered.
+    ///
+    /// # Errors
+    /// Where the server could not be asked.
+    pub fn asked(&mut self, command: u16, body: Vec<u8>) -> Result<Message> {
         for id in std::mem::take(&mut self.let_go) {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -313,66 +385,62 @@ impl Client {
         let mut request = Message::request(command, self.take_id(), body);
         request.session_id = self.session_id;
         request.tree_id = self.tree_id;
-        let answer = self.exchange(&request)?;
-        if answer.status != wire::STATUS_SUCCESS && answer.status != allow {
-            return Err(status_error("the server answered", answer.status));
-        }
-        Ok(answer)
+        self.exchange(&request)
     }
 
     fn exchange(&mut self, request: &Message) -> Result<Message> {
-        let id = request.message_id;
-        request.write(&mut self.writer)?;
-        let answer = Message::expect(&mut self.reader)?;
-        if answer.message_id != id {
-            return Err(protocol_error("an answer to another message"));
-        }
-        Ok(answer)
-    }
-}
-
-impl Pooled for Client {
-    /// While the server has not closed the connection. Every file a send
-    /// opens is closed before the session is kept, so none is held open
-    /// for the next.
-    fn usable(&mut self) -> bool {
-        alive(&self.writer)
-    }
-}
-
-/// The security token a presentation's `step` says, kept as it was said so
-/// it is zeroed as it is dropped; a presentation that ended before the
-/// session setup did is refused.
-fn token(step: Step) -> Result<Said> {
-    match step {
-        Step::Send(said) => Ok(said),
-        Step::Done => Err(TransportError::permanent(
-            "the logon's presentation ended before the session setup did",
-        )),
-    }
-}
-
-/// The failure a status names; retryable where it is the server briefly
-/// busy or a share not yet up.
-#[must_use]
-pub fn status_error(what: &str, status: u32) -> TransportError {
-    let text = format!(
-        "{what}: {} ({status:#010x})",
-        directory::status_name(status)
-    );
-    if matches!(
-        status,
-        0xC000_0043 | 0xC000_0203 | 0x8000_0011 | 0xC000_0235
-    ) {
-        TransportError::retryable(text)
-    } else {
-        TransportError::permanent(text)
+        self.protection.send(request, &mut self.writer)?;
+        let answer = answer_to(request.message_id, &mut self.reader)?;
+        self.protection.take(answer)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
+
+    /// A server slow to answer says `STATUS_PENDING` first: it is no answer,
+    /// and no server says it twice.
+    #[test]
+    fn an_interim_answer_is_waited_past_once() {
+        let asked = Message::request(wire::CREATE, 7, vec![57, 0]);
+        let wire_of = |statuses: &[u32]| -> Vec<u8> {
+            let answers = statuses
+                .iter()
+                .map(|status| asked.respond(*status, vec![9, 0]));
+            answers
+                .flat_map(|answer| answer.to_bytes().expect("bytes"))
+                .collect()
+        };
+        let pending = wire::STATUS_PENDING;
+        let slow = wire_of(&[pending, wire::STATUS_ACCESS_DENIED]);
+        let answer = answer_to(7, &mut &slow[..])
+            .expect("the one that counts")
+            .message;
+        assert_eq!(answer.status, wire::STATUS_ACCESS_DENIED);
+        let refused = answer.successful().expect_err("refused");
+        assert!(refused.message.contains("access is denied"), "{refused}");
+        let endless = wire_of(&[pending, pending, wire::STATUS_SUCCESS]);
+        assert_matches!(answer_to(7, &mut &endless[..]), Err(_), "twice");
+        assert_matches!(answer_to(8, &mut &slow[..]), Err(_), "another's");
+    }
+
+    /// A guest's session, nobody's and one encrypted alone cannot be signed.
+    #[test]
+    fn a_session_that_cannot_be_signed_is_refused_in_words() {
+        assert_matches!(signable(0), Ok(()));
+        for (flags, said) in [
+            (message::GUEST, "as a guest"),
+            (message::ANONYMOUS, "as a guest"),
+            (message::ENCRYPTED, "encrypted"),
+        ] {
+            let refused = signable(flags).expect_err("refused");
+            assert!(refused.message.contains(said), "{refused}");
+            assert!(!refused.retryable, "{refused}");
+        }
+    }
 
     #[test]
     fn a_status_names_its_failure_and_a_transient_is_retryable() {

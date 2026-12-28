@@ -1,11 +1,10 @@
 //! The SMB2 packet header (MS-SMB2 section 2.2.1) and the way it crosses
 //! TCP: a four-byte length a direct-TCP session prefixes each message
 //! with, then the sixty-four-byte synchronous header — the `\xFESMB`
-//! signature, the command, the message id, the tree and session ids, and
-//! the status a response carries. Signing is not done here: with the
-//! signature field left zero a server that does not require signing takes
-//! the message, and the HMAC-SHA256 a server that does is the identity
-//! capability's (ADR-0044). Nothing here knows a command's body.
+//! protocol id, the command, the message id, the tree and session ids, the
+//! status a response carries, and the signature, which is written zero here
+//! and made and checked in `signing.rs` over the header as it crossed.
+//! Nothing here knows a command's body.
 //!
 //! Fields are written with codec's writer and read off codec's cursor, a
 //! field past the end refused, never read as zero (since 2026-12-09).
@@ -25,6 +24,15 @@ pub const HEADER_SIZE: u16 = 64;
 pub const HEADER: usize = HEADER_SIZE as usize;
 /// `SMB2_FLAGS_SERVER_TO_REDIR`: this message is a response.
 const FLAGS_RESPONSE: u32 = 0x0000_0001;
+/// `SMB2_FLAGS_SIGNED`, a bit of the flags' first byte: this message carries
+/// a signature.
+pub const FLAGS_SIGNED: u8 = 0x08;
+/// Where the flags' first byte lies in the header.
+pub const FLAGS_AT: usize = 16;
+/// Where the signature lies in the header, its last sixteen bytes.
+pub const SIGNATURE_AT: std::ops::Range<usize> = 48..HEADER;
+/// The bytes of the length direct TCP puts before each message.
+pub const LENGTH: usize = 4;
 /// The largest message the direct-TCP transport's three-byte length can
 /// say (MS-SMB2 section 2.1): the protocol's own ceiling.
 pub const MAX_MESSAGE: usize = 0x00FF_FFFF;
@@ -47,6 +55,8 @@ pub const CLOSE: u16 = 0x0006;
 pub const READ: u16 = 0x0008;
 /// `SMB2 WRITE`.
 pub const WRITE: u16 = 0x0009;
+/// `SMB2 IOCTL`, which confirms what was negotiated.
+pub const IOCTL: u16 = 0x000B;
 /// `SMB2 QUERY_DIRECTORY`.
 pub const QUERY_DIRECTORY: u16 = 0x000E;
 /// `SMB2 SET_INFO`, which renames a file.
@@ -67,6 +77,19 @@ pub const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
 pub const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
 /// `STATUS_BAD_NETWORK_NAME`, no such share.
 pub const STATUS_BAD_NETWORK_NAME: u32 = 0xC000_00CC;
+/// `STATUS_DELETE_PENDING`, a name on its way out.
+pub const STATUS_DELETE_PENDING: u32 = 0xC000_0056;
+/// `STATUS_SHARING_VIOLATION`, a file another holds open.
+pub const STATUS_SHARING_VIOLATION: u32 = 0xC000_0043;
+/// `STATUS_ACCESS_DENIED`.
+pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+/// `STATUS_FILE_IS_A_DIRECTORY`, a folder where a file was named.
+pub const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
+/// `STATUS_OBJECT_NAME_INVALID`, a name the share can hold no file under.
+pub const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+/// `STATUS_PENDING`: an interim answer, the one that counts following under
+/// the same message id (MS-SMB2 section 3.2.5.1.5).
+pub const STATUS_PENDING: u32 = 0x0000_0103;
 /// `STATUS_END_OF_FILE`.
 pub const STATUS_END_OF_FILE: u32 = 0xC000_0011;
 
@@ -88,9 +111,17 @@ pub struct Message {
 }
 
 impl Message {
-    /// A request of `command`.
+    /// A request of `command`. A body whose `StructureSize`, its first two
+    /// bytes, counts one byte of a variable part it carries none of is filled
+    /// to it: a server refuses a shorter one.
     #[must_use]
-    pub fn request(command: u16, message_id: u64, body: Vec<u8>) -> Self {
+    pub fn request(command: u16, message_id: u64, mut body: Vec<u8>) -> Self {
+        let said = body
+            .first_chunk::<2>()
+            .map_or(0, |size| u16::from_le_bytes(*size));
+        if usize::from(said) == body.len().saturating_add(1) {
+            body.push(0);
+        }
         Self {
             command,
             status: STATUS_SUCCESS,
@@ -141,10 +172,11 @@ impl Message {
                     "an SMB2 message of {length} bytes, over the {MAX_MESSAGE} its length says"
                 ))
             })?;
-        let mut out = Vec::with_capacity(length.saturating_add(4));
+        let mut out = Vec::with_capacity(length.saturating_add(LENGTH));
         out.u32_be(said).bytes(&SIGNATURE).u16_le(HEADER_SIZE);
-        // The credit charge, then the status and the command.
-        out.u16_le(0).u32_le(self.status).u16_le(self.command);
+        // The credit charge, one for the 64 KiB a message carries at most, then
+        // the status and the command.
+        out.u16_le(1).u32_le(self.status).u16_le(self.command);
         // One credit asked for, the flags, no next command.
         out.u16_le(1).u32_le(self.flags).u32_le(0);
         // The message id, the reserved process id, the tree and session.
@@ -154,18 +186,28 @@ impl Message {
             .bytes(&self.body);
         Ok(out)
     }
+}
 
-    /// Write this message and flush.
-    ///
-    /// # Errors
-    /// Where the message is over [`MAX_MESSAGE`], or the connection broke.
-    pub fn write(&self, writer: &mut impl Write) -> Result<()> {
-        writer
-            .write_all(&self.to_bytes()?)
-            .and_then(|()| writer.flush())
-            .map_err(|e| classify("writing a message", &e))
-    }
+/// Write `framed`, a message as it crosses, and flush.
+///
+/// # Errors
+/// Where the connection broke.
+pub fn put(writer: &mut impl Write, framed: &[u8]) -> Result<()> {
+    writer
+        .write_all(framed)
+        .and_then(|()| writer.flush())
+        .map_err(|e| classify("writing a message", &e))
+}
 
+/// One message as it came: its header as it crossed, which its signature
+/// covers, beside what the header says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub message: Message,
+    pub header: [u8; HEADER],
+}
+
+impl Received {
     /// Read one message; `None` where the connection closed cleanly before
     /// one began.
     ///
@@ -205,7 +247,7 @@ impl Message {
         // The reserved process id.
         header.skip(4)?;
         let (tree_id, session_id) = (header.u32_le()?, header.u64_le()?);
-        Ok(Some(Self {
+        let message = Message {
             command,
             status,
             flags,
@@ -213,13 +255,17 @@ impl Message {
             tree_id,
             session_id,
             body,
+        };
+        Ok(Some(Self {
+            message,
+            header: raw,
         }))
     }
 
     /// Read one message, which must be there.
     ///
     /// # Errors
-    /// As [`Message::read`], and where the connection closed.
+    /// As [`Received::read`], and where the connection closed.
     pub fn expect(reader: &mut impl Read) -> Result<Self> {
         Self::read(reader)?.ok_or_else(|| protocol_error("the peer closed the connection"))
     }
@@ -258,18 +304,18 @@ mod tests {
         with_ids.tree_id = 3;
         with_ids.session_id = 9;
         let mut wire = Vec::new();
-        with_ids.write(&mut wire).expect("write");
+        wire.extend(with_ids.to_bytes().expect("bytes"));
         let response = with_ids.respond(STATUS_SUCCESS, b"answer".to_vec());
-        response.write(&mut wire).expect("write");
+        wire.extend(response.to_bytes().expect("bytes"));
         let mut cursor = &wire[..];
-        let read = Message::expect(&mut cursor).expect("request");
+        let read = Received::expect(&mut cursor).expect("request").message;
         assert_eq!(read, with_ids);
         assert!(!read.is_response());
-        let read = Message::expect(&mut cursor).expect("response");
+        let read = Received::expect(&mut cursor).expect("response").message;
         assert!(read.is_response());
         assert_eq!(read.tree_id, 3);
         assert_eq!(read.session_id, 9);
-        assert_eq!(Message::read(&mut cursor).expect("closed"), None);
+        assert_eq!(Received::read(&mut cursor).expect("closed"), None);
     }
 
     #[test]
@@ -284,7 +330,7 @@ mod tests {
             .to_bytes()
             .expect("bytes");
         bad[4] = 0;
-        assert_matches!(Message::read(&mut &bad[..]), Err(_), "no signature");
+        assert_matches!(Received::read(&mut &bad[..]), Err(_), "no signature");
     }
 
     /// Until 2026-12-09 a message over what its length says had that length
@@ -295,6 +341,5 @@ mod tests {
         let over = Message::request(WRITE, 1, vec![0; MAX_MESSAGE]);
         let refused = over.to_bytes().expect_err("over the three bytes");
         assert!(refused.message.contains("over the"), "{refused}");
-        assert_matches!(over.write(&mut Vec::new()), Err(_));
     }
 }

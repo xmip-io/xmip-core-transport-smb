@@ -1,42 +1,52 @@
 //! The kept SMB session, shared by the pool and the arrivals of the
 //! receive that listed on it.
 //!
-//! A receive lists the share and hands each file back unread. Its body
-//! opens the file on its first read and reads it a `READ` at a time as the
-//! runtime asks, closing it at its end; its acknowledgement removes it on
-//! `Accepted`, where the file under its name is still the one that was read
-//! (`Client::remove_read`): one put in its place meanwhile is a new arrival,
-//! listed next. A refused file is left where it lies
-//! and remembered with its stamp, and a listing leaves it out while it lies
-//! so (`transport::Refused`). SMB2 carries any number of open files
-//! on one session, so the session is locked for one request and its answer,
-//! never across a file: a send on the same session goes between two reads.
+//! A receive lists the share, claims what is finished (`crate::site`) and
+//! hands each file back unread. Its body opens the claimed file on its first
+//! read and reads it a `READ` at a time as the runtime asks, closing it at
+//! its end; its acknowledgement removes it on `Accepted` and renames it back
+//! otherwise. A Location told to leave files claims nothing, and its body
+//! reads the file as it lies, failing where it is no longer the one taken.
+//! SMB2 carries any number of open files on one session, so the session is
+//! locked for one request and its answer, or a few, never across a file: a
+//! send on the same session goes between two reads.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
 use transport::body::chunked;
+use transport::claim::Taken;
 use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::Pooled;
-use transport::{Acknowledgement, Arrived, Refused, Verdict};
+use transport::{Acknowledgement, Arrived};
 
 use crate::client::Client;
-use crate::directory::{Listed, Stamp};
+use crate::directory::Stamp;
 use crate::message::FileId;
 
 /// A set-up session on one share, kept by the pool and shared with the
 /// arrivals of the receive that listed on it.
 #[derive(Clone, Debug)]
-pub struct Connection(Arc<Mutex<Client>>);
+pub struct Connection {
+    client: Arc<Mutex<Client>>,
+    /// Whether its files are left in place: their stamps then say when
+    /// anything of them changed ([`Stamp::changed`]).
+    leaving: bool,
+}
 
 impl Connection {
+    /// `client`'s session, on which a Location takes files, `leaving` them
+    /// in place or claiming them.
     #[must_use]
-    pub fn new(client: Client) -> Self {
-        Self(Arc::new(Mutex::new(client)))
+    pub fn new(client: Client, leaving: bool) -> Self {
+        Self {
+            client: Arc::new(Mutex::new(client)),
+            leaving,
+        }
     }
 
     fn client(&self) -> MutexGuard<'_, Client> {
-        self.0.locked()
+        self.client.locked()
     }
 
     /// Run `act` on the session: one request and its answer, or a few.
@@ -47,54 +57,68 @@ impl Connection {
         act(&mut self.client())
     }
 
-    /// `listed`, listed on this session, as an arrival from `origin`: read
-    /// as the runtime asks, removed on `Accepted` where `remove` says, left
-    /// on `Failed`, and left on `Refused` and remembered in `refused` with
-    /// its stamp — a refusal is not a consumption, and the file is the only
-    /// copy.
+    /// `stamp` as this Location compares one.
     #[must_use]
-    pub fn arrival(
+    pub fn stamped(&self, stamp: Stamp) -> Stamp {
+        Stamp {
+            changed: stamp.changed.filter(|_| self.leaving),
+            ..stamp
+        }
+    }
+
+    /// The file `taken`, claimed on this session, as an arrival from
+    /// `origin`, its verdict told through `acknowledgement`.
+    #[must_use]
+    pub fn claimed(
         &self,
         origin: String,
-        (name, stamp): Listed,
-        remove: bool,
-        refused: &Refused<String, Stamp>,
+        taken: Taken,
+        acknowledgement: Acknowledgement,
     ) -> Arrived {
-        let connection = self.clone();
-        let removing = name.clone();
-        let read = Arc::new(OnceLock::new());
-        let opened = Arc::clone(&read);
-        let told = Acknowledgement::deferred(move |verdict| match verdict {
-            // What the listing said, where nothing of it was read.
-            Verdict::Accepted if remove => {
-                let read = opened.get().copied().unwrap_or(stamp);
-                (connection.with(|client| client.remove_read(&removing, read))).map(drop)
-            }
-            Verdict::Accepted | Verdict::Refused(_) | Verdict::Failed => Ok(()),
-        });
-        let acknowledgement = refused.retained(name.clone(), stamp, told, !remove);
+        self.arrival(origin, taken.claimed, None, acknowledgement)
+            .named(taken.dropped)
+    }
+
+    /// The file `name`, taken as it lies as `stamp`, as an arrival from
+    /// `origin`: its record names it as it lies, across reconnects and
+    /// restarts, so it is published once.
+    #[must_use]
+    pub fn left(
+        &self,
+        origin: &str,
+        name: String,
+        stamp: Stamp,
+        acknowledgement: Acknowledgement,
+    ) -> Arrived {
+        let changed = stamp.changed.unwrap_or(stamp.written);
+        let [written, length, changed] =
+            [stamp.written, stamp.length, changed].map(|said| said.to_string());
+        self.arrival(
+            origin.to_string(),
+            name.clone(),
+            Some(stamp),
+            acknowledgement,
+        )
+        .with_record(&["smb", origin, &written, &length, &changed])
+        .left_in_place()
+        .named(name)
+    }
+
+    fn arrival(
+        &self,
+        origin: String,
+        name: String,
+        taken: Option<Stamp>,
+        acknowledgement: Acknowledgement,
+    ) -> Arrived {
         let mut file = ShareFile {
             connection: self.clone(),
             name,
-            listed: stamp.length,
-            read,
+            taken,
             open: None,
             offset: 0,
         };
-        let body = chunked(move || file.next_chunk());
-        if remove {
-            return Arrived::new(origin, body, acknowledgement).detected();
-        }
-        // Keep the Ledger identity stable across reconnects and restarts.
-        // A changed body under the same stamp is a receipt conflict.
-        Arrived::new(origin.clone(), body, acknowledgement)
-            .with_record(&[
-                "smb",
-                &origin,
-                &stamp.written.to_string(),
-                &stamp.length.to_string(),
-            ])
-            .detected()
+        Arrived::new(origin, chunked(move || file.next_chunk()), acknowledgement).detected()
     }
 }
 
@@ -109,10 +133,8 @@ impl Pooled for Connection {
 struct ShareFile {
     connection: Connection,
     name: String,
-    /// Its length as it was listed.
-    listed: u64,
-    /// Its stamp as it was opened: what its removal compares.
-    read: Arc<OnceLock<Stamp>>,
+    /// Its stamp as it was taken, where it lies unclaimed.
+    taken: Option<Stamp>,
     /// The open file and its length as it was opened, or `None` before the
     /// first read and after the end.
     open: Option<(FileId, u64)>,
@@ -130,13 +152,14 @@ impl ShareFile {
             None if self.offset > 0 => return Ok(None),
             None => {
                 let (id, stamp) = client.open(&self.name)?;
-                self.read.get_or_init(|| stamp);
+                let opened = self.connection.stamped(stamp);
+                if self.taken.is_some_and(|taken| taken != opened) {
+                    client.close_later(id);
+                    return Err(TransportError::retryable("the file changed after listing"));
+                }
                 *self.open.insert((id, stamp.length))
             }
         };
-        if length != self.listed {
-            return Err(TransportError::retryable("the file changed after listing"));
-        }
         // The length the open answered ends the file without a `READ` more.
         let read = if self.offset < length {
             client.read_at(id, self.offset)?
@@ -169,7 +192,7 @@ impl ShareFile {
 impl Drop for ShareFile {
     /// A body let go before its end has the file it opened closed before
     /// the session's next request: a drop neither waits on the server nor
-    /// fails (C-DTOR-BLOCK; until 2026-12-09 it closed the file here).
+    /// fails (C-DTOR-BLOCK).
     fn drop(&mut self) {
         if let Some((id, _)) = self.open.take() {
             self.connection.client().close_later(id);

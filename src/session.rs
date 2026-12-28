@@ -2,11 +2,11 @@
 //! and what a Receive Location that accepts writes directly runs.
 //!
 //! Not an SMB server. One session answers one client over one share kept
-//! in memory: it negotiates the 2.0.2 dialect, sets up a session with the
-//! `NTLMSSP` challenge and admits the logon — only the login it is given,
-//! where it is given one ([`crate::logon::admits`]), answering any other
-//! `STATUS_LOGON_FAILURE`, and as a guest otherwise — connects the one
-//! tree, and serves create, write, read, rename, close and query-directory
+//! in memory: it negotiates the latest dialect the client offers, sets up a
+//! session with the `NTLMSSP` challenge and admits the logon — only the login
+//! it is given, where it is given one ([`crate::logon::admitted`]), its
+//! messages signed, answering any other `STATUS_LOGON_FAILURE`, and as a
+//! guest otherwise — connects the one tree (`session/opening.rs`), and serves create, write, read, rename, close and query-directory
 //! over the files in memory. A file the client wrote is handed up as a
 //! Stream when it is closed, and a sent file written beside its target
 //! when the handle that renamed it into place is, never under the name it
@@ -23,14 +23,13 @@ use transport::error::{Result, fitting, protocol_error};
 use transport::socket;
 use transport::taken::Taken;
 
-use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
-use ntlm::{Authenticate, Challenge, Negotiate};
-
 use crate::directory::{self, Stamp, Written};
 use crate::message::{self, FileId};
-use crate::wire::{self, Message};
+use crate::signing::Protection;
+use crate::wire::{self, Message, Received};
 
 mod arrival;
+mod opening;
 
 /// The share this session serves.
 pub const SHARE: &str = "xmip";
@@ -50,7 +49,7 @@ pub enum Event {
     Read(String),
     /// The client closed a file opened to delete; it is gone.
     Removed(String),
-    /// The client listed the share.
+    /// The client listed the share to its end.
     Listed,
 }
 
@@ -61,6 +60,8 @@ struct Open {
     name: String,
     written: bool,
     delete_on_close: bool,
+    /// Of a folder, how many of its entries a listing has given.
+    listed: usize,
 }
 
 /// One client's connection to the share kept in memory.
@@ -70,6 +71,13 @@ pub struct Session {
     writer: TcpStream,
     peer: SocketAddr,
     id: u64,
+    /// The dialect agreed.
+    dialect: u16,
+    /// What the client offered and what this end agreed, each as it is
+    /// confirmed.
+    negotiated: (Vec<u8>, Vec<u8>),
+    /// How its messages are signed and checked.
+    protection: Protection,
     tree: String,
     files: BTreeMap<String, Vec<u8>>,
     /// When each file was last written, which a listing gives.
@@ -80,7 +88,8 @@ pub struct Session {
 
 /// A session id nobody can guess, one a connection, drawn from the
 /// operating system's random source: a predictable id lets another
-/// connection name a session it did not set up wherever signing is off.
+/// connection name a session it did not set up where it is a guest's,
+/// unsigned.
 /// Never zero, which names no session, nor all ones, which a compounded
 /// request uses for the one before it (MS-SMB2 3.3.5.2.7.2).
 fn session_id() -> u64 {
@@ -93,14 +102,16 @@ fn session_id() -> u64 {
 }
 
 impl Session {
-    /// Accept one client on `listener`: negotiate, set up the session,
-    /// admitting only `admitted` where it is given, and connect the tree.
+    /// Accept one client on `listener`: negotiate a dialect no later
+    /// than `latest`, set up the session, admitting only `admitted` where it
+    /// is given, and connect the tree.
     ///
     /// # Errors
     /// Where the connection could not be accepted, the client did not open
     /// with the SMB2 handshake, or its logon was refused.
     pub fn accept(
         listener: &TcpListener,
+        latest: u16,
         admitted: Option<&Login>,
         timeout: Option<Duration>,
     ) -> Result<Self> {
@@ -111,69 +122,19 @@ impl Session {
             writer,
             peer,
             id: session_id(),
+            dialect: latest,
+            negotiated: (Vec::new(), Vec::new()),
+            protection: Protection::opening(),
             tree: String::new(),
             files: BTreeMap::new(),
             written: Written::default(),
             handles: BTreeMap::new(),
             next_handle: 1,
         };
-        session.negotiate()?;
+        session.negotiate(latest)?;
         session.session_setup(admitted)?;
         session.tree_connect()?;
         Ok(session)
-    }
-
-    fn negotiate(&mut self) -> Result<()> {
-        let request = self.expect(wire::NEGOTIATE)?;
-        let answer = request.respond(wire::STATUS_SUCCESS, message::negotiate_response());
-        answer.write(&mut self.writer)
-    }
-
-    fn session_setup(&mut self, admitted: Option<&Login>) -> Result<()> {
-        let negotiate = self.expect(wire::SESSION_SETUP)?;
-        let asked = Negotiate::parse(message::session_token(&negotiate.body)?)
-            .map_err(|error| protocol_error(error.message))?;
-        let nonce = fresh_nonce();
-        let offered = Challenge::new(asked.flags & (NEGOTIATE_UNICODE | NEGOTIATE_NTLM), nonce);
-        let mut challenge = negotiate.respond(
-            wire::STATUS_MORE_PROCESSING,
-            message::session_setup_response(&offered.to_bytes())?,
-        );
-        challenge.session_id = self.id;
-        challenge.write(&mut self.writer)?;
-        let authenticate = self.expect(wire::SESSION_SETUP)?;
-        let read = Authenticate::parse(message::session_token(&authenticate.body)?)
-            .map_err(|error| protocol_error(error.message))?;
-        if admitted.is_some_and(|login| !crate::logon::admits(login, nonce, &read)) {
-            let refused = authenticate.respond(wire::STATUS_LOGON_FAILURE, Vec::new());
-            refused.write(&mut self.writer)?;
-            let failed = wire::STATUS_LOGON_FAILURE;
-            return Err(crate::client::status_error("the client's logon", failed));
-        }
-        let answer =
-            authenticate.respond(wire::STATUS_SUCCESS, message::session_setup_response(&[])?);
-        answer.write(&mut self.writer)
-    }
-
-    fn tree_connect(&mut self) -> Result<()> {
-        let request = self.expect(wire::TREE_CONNECT)?;
-        let path = message::tree_connect_path(&request.body)?;
-        let share = path.rsplit('\\').next().unwrap_or(&path).to_string();
-        let (status, body) = if share == SHARE {
-            (wire::STATUS_SUCCESS, message::tree_connect_response())
-        } else {
-            (wire::STATUS_BAD_NETWORK_NAME, Vec::new())
-        };
-        let mut answer = request.respond(status, body);
-        answer.tree_id = 1;
-        answer.write(&mut self.writer)?;
-        if status != wire::STATUS_SUCCESS {
-            return Err(protocol_error(format!(
-                "a tree connect for {share:?}, not {SHARE:?}"
-            )));
-        }
-        self.tree = share;
-        Ok(())
     }
 
     /// Serve these files to opens, reads and listings.
@@ -217,9 +178,10 @@ impl Session {
     /// Where the connection broke, or nothing arrived before the timeout.
     pub fn next_event(&mut self) -> Result<Option<Event>> {
         loop {
-            let Some(request) = Message::read(&mut self.reader)? else {
+            let Some(received) = Received::read(&mut self.reader)? else {
                 return Ok(None);
             };
+            let request = self.protection.take(received)?;
             if request.command == wire::LOGOFF {
                 return Ok(None);
             }
@@ -237,6 +199,7 @@ impl Session {
             wire::CLOSE => self.on_close(request),
             wire::SET_INFO => self.on_set_info(request),
             wire::QUERY_DIRECTORY => self.on_query(request),
+            wire::IOCTL => self.on_ioctl(request),
             wire::TREE_DISCONNECT => {
                 self.answer(request, wire::STATUS_SUCCESS, vec![4, 0, 0, 0])?;
                 Ok(None)
@@ -276,6 +239,7 @@ impl Session {
                 name: name.clone(),
                 written: false,
                 delete_on_close: options & message::FILE_DELETE_ON_CLOSE != 0,
+                listed: 0,
             },
         );
         self.answer(
@@ -345,24 +309,43 @@ impl Session {
     }
 
     fn on_query(&mut self, request: &Message) -> Result<Option<Event>> {
-        directory::id(&request.body)?;
-        let listed: Vec<_> = (self.files.keys())
-            .map(|name| (name.clone(), self.stamp(name)))
-            .collect();
-        if listed.is_empty() {
+        let (id, room) = directory::asked(&request.body)?;
+        let entries = self.entries();
+        let Some(open) = self.handles.get_mut(&id.0) else {
+            self.answer(request, wire::STATUS_OBJECT_NAME_NOT_FOUND, Vec::new())?;
+            return Ok(None);
+        };
+        let rest = entries.get(open.listed..).unwrap_or_default();
+        if rest.is_empty() {
             self.answer(request, wire::STATUS_NO_MORE_FILES, Vec::new())?;
-        } else {
-            let body = directory::response(&listed)?;
-            self.answer(request, wire::STATUS_SUCCESS, body)?;
+            return Ok(Some(Event::Listed));
         }
-        Ok(Some(Event::Listed))
+        let (body, given) = directory::response(rest, room as usize)?;
+        open.listed = open.listed.saturating_add(given);
+        self.answer(request, wire::STATUS_SUCCESS, body)?;
+        Ok(None)
+    }
+
+    /// What lies in the share's root: each file with its stamp, and each
+    /// folder that holds one, without.
+    fn entries(&self) -> Vec<(String, Option<Stamp>)> {
+        let entries: BTreeMap<&str, Option<Stamp>> = (self.files.keys())
+            .map(|name| match name.split_once(['/', '\\']) {
+                Some((folder, _)) => (folder, None),
+                None => (name.as_str(), Some(self.stamp(name))),
+            })
+            .collect();
+        let owned = |(name, stamp): (&str, _)| (name.to_owned(), stamp);
+        entries.into_iter().map(owned).collect()
     }
 
     /// What says the file `name` is unchanged.
     fn stamp(&self, name: &str) -> Stamp {
+        let (written, changed) = self.written.at(name);
         Stamp {
             length: self.files.get(name).map_or_default(Vec::len) as u64,
-            written: self.written.at(name),
+            written,
+            changed: Some(changed),
         }
     }
 
@@ -370,37 +353,13 @@ impl Session {
         let mut answer = request.respond(status, body);
         answer.session_id = self.id;
         answer.tree_id = request.tree_id;
-        answer.write(&mut self.writer)
+        self.protection.send(&answer, &mut self.writer)
     }
-
-    fn expect(&mut self, command: u16) -> Result<Message> {
-        let request = Message::expect(&mut self.reader)?;
-        if request.command == command {
-            Ok(request)
-        } else {
-            Err(protocol_error(format!(
-                "command {:#06x} where {command:#06x} was due",
-                request.command
-            )))
-        }
-    }
-}
-
-/// Eight random bytes: the NTLM server challenge a logon answers.
-fn fresh_nonce() -> [u8; 8] {
-    codec::random::array()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_nonce_is_eight_bytes_and_fresh() {
-        let first = fresh_nonce();
-        assert_eq!(first.len(), 8);
-        assert_ne!(first, fresh_nonce());
-    }
 
     #[test]
     fn a_session_id_is_drawn_not_counted() {

@@ -1,9 +1,9 @@
 # xmip-core-transport-smb
 
 SMB (Server Message Block) transport: one file on a share is one Stream, its
-name kept beside it, `smb://server/share/name`. It speaks SMB2, dialect
-2.0.2, over TCP (Transmission Control Protocol) on port 445, connected to
-one share. A Receive Location lists the share and takes each file; a Send
+name kept beside it, `smb://server/share/name`. It speaks SMB2 and
+SMB 3, the latest dialect both ends speak from 2.0.2 to 3.1.1, signed, over
+TCP (Transmission Control Protocol) on port 445, connected to one share. A Receive Location lists the share and takes each file; a Send
 Location writes each Message as a file of the share. A technology of
 [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
@@ -18,14 +18,24 @@ A Location sets up its session once per server and share and keeps it
 (`transport::Pool`); a receive and a send on one session each hold it for
 one request and its answer, never across a file.
 
-A Receive Location lists the share and hands each file back unread,
-passing over a file a send is still writing beside its target
-(`transport::claim::may_arrive`), and no more files of a listing than the
-runtime has room for. Its body opens the file on its first read and reads
-it a `READ` of at most 1 MiB (`client::CHUNK`) at a time as the runtime
-asks, never whole in memory. The share has no exclusive step this
-transport takes, so `Transport::claims` answers `NoNativeClaim` (ADR-0024
-clause 5).
+A Receive Location lists the share and takes each file as the file family
+takes one (`transport::claim`; ADR-0024 clause 5), no more of a listing than
+the runtime has room for:
+
+- **Whole.** A file is found by one receive and taken by the next that finds
+  its `EndOfFile` and `LastWriteTime` alike; one a producer still writes, or
+  still holds open, waits. A file a send is still writing beside its target
+  is passed over.
+- **Once.** The file is claimed: its turn is a file created only where none
+  lies (`FILE_CREATE`), and under it the file is renamed to
+  `<name>.xmip-claim.<node location, percent-encoded>~<start>.<nanoseconds>`,
+  so of several nodes over one share one takes it (`src/site.rs`). What a
+  node that stopped had claimed goes back as it starts again.
+
+The Location's user must be let create, rename and delete in the folder. The
+body opens the claimed file on its first read and reads it a `READ` of at
+most 64 KiB (`client::CHUNK`), or as much as the server offers, at a time as
+the runtime asks, never whole in memory.
 
 A Send Location's address is the server, and every send names the empty
 target (`Configured::own_target`, `transport::destination::OWN`): the share
@@ -70,27 +80,42 @@ name = "order-{message}.edi"     # billing\order-<identifier>.edi, for one recei
 
 A file is consumed only after the runtime's whole receive cycle:
 
-- **Accepted**: it is removed, unless `leave_files = true`, where the file
-  under its name is still the one that was read. Its removal opens it,
-  sharing it with readers only, compares the `EndOfFile` and
-  `LastWriteTime` its `CREATE` answers with those it was read under, and
-  only then has it deleted as it is closed (`FileDispositionInformation`).
-  A file put in its place meanwhile is left, and arrives itself.
-- **Refused**: it is left where it lies, whatever the setting: a refusal at
-  a transport gate keeps nothing in Xmip, so the file is the only copy. This
-  Location does not receive it again while it is unchanged, by the
-  `EndOfFile` and `LastWriteTime` its `QUERY_DIRECTORY` entry carries
-  (`FileDirectoryInformation`); written again, it is a new arrival. What is
-  remembered as refused is the node process's: a node started again
-  receives a refused file once more.
-- **Failed**: it is left, and the next receive lists it again.
+- **Accepted**: the claimed file is removed. A file dropped under its name
+  meanwhile is another, and arrives itself.
+- **Refused**: it goes back under its name: a refusal at a transport gate
+  keeps nothing in Xmip, so the file is the only copy. This Location does not
+  receive it again while its `EndOfFile` and `LastWriteTime` are unchanged;
+  written again, it is a new arrival. What is remembered as refused is the
+  node process's: a node started again receives a refused file once more.
+- **Failed**: it goes back under its name, and a later receive takes it
+  again.
+
+A file never goes back over one dropped under its name since: it is then
+held under its claimed name until that name is free.
+
+**`leave_in_place = true`** leaves what is accepted where it lies, for a
+share another system reads too, or one Xmip may only read: nothing is
+claimed, renamed or removed. A file is received once while it lies
+unchanged, by its size, write time and change time, however many nodes read
+the share and however often they start: Xmip Storage keeps the receipt of
+each without end. Written again, it is received again.
 
 ## Security
 
-- **The wire.** In the clear both ways: SMB2 with no signing and no
-  encryption. A server that requires signing, as Windows 11 24H2 and
-  Windows Server 2025 do by default, refuses the session, and this
-  transport says so.
+- **The wire.** Signed both ways, always, where a user is named: every
+  message from the server's word that the logon holds, so Windows 11 24H2,
+  Windows Server 2025 and a domain controller, which require it, take the
+  session. A message that comes with no signature, or a wrong one, is
+  refused and the session let go (`src/signing.rs`). SMB 3.1.1 signs with
+  AES-128-CMAC under a key made over the SHA-512 of every message that set
+  the session up; 3.0 and 3.0.2 with AES-128-CMAC, 2.0.2 and 2.1 with
+  HMAC-SHA256, and there what was negotiated is confirmed under signature
+  (`FSCTL_VALIDATE_NEGOTIATE_INFO`), so nobody between the two chose the
+  dialect. The content is not encrypted: a server or a share that takes
+  encrypted messages alone refuses the session.
+- **Guests.** A server that admits the user as a guest or as nobody is
+  refused in words: such a session has no key to sign by. A Location that
+  names no secret logs on as a guest, and its session goes unsigned.
 - **What it presents.** An NTLM (NT LAN Manager) logon in the session
   setup (`Configured::FRAMES` and `Configured::OWN`, `Token`), presented by
   [xmip-core-authenticate-ntlm](https://github.com/xmip-io/xmip-core-authenticate-ntlm)'s
@@ -106,15 +131,16 @@ A file is consumed only after the runtime's whole receive cycle:
   (ADR-0019 clause 3). It is read as each session is set up, never per file
   on a kept one (ADR-0019, amendment 2026-11-25). A Location that names no
   secret logs on with the names alone, as a guest.
-- **Not spoken yet.** Signing, SMB 3's encryption and Kerberos (open
-  problems 33 and 278); NTLM's workstation, target name and channel binding
+- **Not spoken yet.** SMB 3's encryption, signing with AES-128-GMAC and
+  Kerberos (open problems 33 and 278); NTLM's workstation, target name and channel binding
   (open problem 292).
 
 The in-process server, given a login (`SmbTransport::admitting`), admits
 only an AUTHENTICATE for that user whose proof its password makes, through
-`ntlm::response`, answering any other `STATUS_LOGON_FAILURE`; given none,
-it admits any logon as a guest. It draws each session id from the operating
-system's random source (`codec::random`), never zero or all ones.
+`ntlm::response`, and signs its session, answering any other
+`STATUS_LOGON_FAILURE`; given none, it admits any logon as a guest, so a
+Location that names a secret refuses it. It draws each session id from the
+operating system's random source (`codec::random`), never zero or all ones.
 
 ## The declaration
 
@@ -128,11 +154,18 @@ alone, NTLM behind its default, as the capability's guide says:
 | `share` | both | required | the share listed, and written into where a target names none |
 | `domain` | both | `WORKGROUP` | the domain of the user the logon presents |
 | `user` | both | `xmip` | the user the logon presents, its password the secret |
-| `leave_files` | receive | optional | leaves accepted files in place; removed when left out |
+| `leave_in_place` | receive | `false` | leaves accepted files where they lie, each received once while unchanged |
 | `name` | send | optional | the file family's name pattern, `{message}` the identifier |
 | `timeout` | both | unbounded | how long a server stopping mid-answer is waited on |
 
 ## Verification
+
+The signing keys, the preauthentication hash and a Windows server's signed
+answer are held to Microsoft's published ones (`src/signing.rs`). Against a
+real server, with ntlm's own presenter, the estate's root holds the test
+(`.src/test/smb.rs`), ignored where none is named: `XMIP_SMB` is
+`DOMAIN\user@host:445/share`, the share empty, and `XMIP_SMB_SECRET` a file
+holding the password.
 
 The included workflow is manual-only and calls the versioned shared workflow at
 `xmip-io/.github@v1`.

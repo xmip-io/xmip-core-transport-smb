@@ -1,7 +1,7 @@
 //! The SMB2 command bodies this transport speaks (MS-SMB2 section 2.2):
 //! the request a client sends and the response a server answers, for the
-//! nine commands that carry one file — negotiate, session setup, tree
-//! connect, create, write, read, close, query directory, and set info,
+//! ten commands that carry one file — negotiate and the control that
+//! confirms it (`message/negotiation.rs`), session setup, tree connect, create, write, read, close, query directory, and set info,
 //! which renames a sent file into place (`message/rename.rs`). The fixed
 //! parts and their structure sizes, offsets and dispositions are the
 //! specification's; a directory entry is carried in a simplified shape,
@@ -11,17 +11,23 @@
 //! field past the end is refused, and a length its field cannot say is
 //! refused rather than cut to fit ([`fitting`]; since 2026-12-09).
 
-mod removal;
+mod negotiation;
+mod opening;
 mod rename;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use transport::error::{Result, fitting, protocol_error};
+use transport::error::{Result, fitting};
 
 use crate::directory::Stamp;
 use crate::wire::{HEADER_SIZE, region};
 
-pub use removal::{open_to_remove, removal_id, removal_request};
+pub use negotiation::{
+    Agreed, Limits, Offer, SIGNING_ENABLED, SIGNING_REQUIRED, agreed, negotiate_request,
+    negotiate_response, offered, validate_fields, validate_request, validate_response, validated,
+};
+use opening::{EVERYONE, READERS, TO_READ};
+pub use opening::{open_beside, open_to_look, open_to_rename};
 pub use rename::{rename_fields, rename_request, set_info_response};
 
 /// `FILE_OPEN`: open an existing file.
@@ -35,6 +41,13 @@ pub const FILE_DIRECTORY: u32 = 0x0000_0001;
 /// `FILE_DELETE_ON_CLOSE`, a create option: remove the file when it is
 /// closed.
 pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+
+/// `DELETE`, `SYNCHRONIZE` and `FILE_READ_ATTRIBUTES`: what a file is removed
+/// with.
+const TO_REMOVE: u32 = 0x0011_0080;
+/// `FILE_GENERIC_WRITE` and `FILE_READ_ATTRIBUTES`: what a new file is
+/// written with.
+const TO_WRITE: u32 = 0x0012_0196;
 
 /// Where a `READ` response's data starts, counted from the header: its
 /// one-byte `DataOffset`, past the header and the sixteen fixed bytes.
@@ -59,76 +72,53 @@ impl FileId {
     }
 }
 
-/// A `NEGOTIATE` request offering the 2.0.2 dialect.
-#[must_use]
-pub fn negotiate_request() -> Vec<u8> {
-    let mut out = Vec::with_capacity(30);
-    out.u16_le(36).u16_le(1).u16_le(1).u16_le(0).u32_le(0);
-    out.bytes(&[0; 16]).u16_le(0x0202);
-    out
-}
-
-/// A `NEGOTIATE` response naming the 2.0.2 dialect.
-#[must_use]
-pub fn negotiate_response() -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
-    out.u16_le(65).u16_le(1).u16_le(0x0202).bytes(&[0; 22]);
-    out.u32_le(65536)
-        .u32_le(65536)
-        .u32_le(65536)
-        .bytes(&[0; 24]);
-    out
-}
-
-/// The single-credit limits for the dialect this client offers.
-pub(crate) fn limits(body: &[u8]) -> Result<(u32, u32)> {
-    let mut fields = Cursor::new(body);
-    if fields.u16_le()? != 65 {
-        return Err(protocol_error("an invalid SMB negotiation response"));
-    }
-    fields.skip(2)?;
-    if fields.u16_le()? != 0x0202 {
-        return Err(protocol_error(
-            "the server selected an unoffered SMB dialect",
-        ));
-    }
-    fields.skip(26)?;
-    let read = fields.u32_le()?;
-    let write = fields.u32_le()?;
-    if read == 0 || write == 0 {
-        return Err(protocol_error("the server offered a zero transfer limit"));
-    }
-    Ok((read.min(65536), write.min(65536)))
-}
+/// `SMB2_SESSION_FLAG_IS_GUEST` and `SMB2_SESSION_FLAG_IS_NULL`: the logon
+/// holds as a guest or as nobody, and the session has no key to sign by.
+pub const GUEST: u16 = 0x0001;
+pub const ANONYMOUS: u16 = 0x0002;
+/// `SMB2_SESSION_FLAG_ENCRYPT_DATA`: the server takes encrypted messages
+/// alone.
+pub const ENCRYPTED: u16 = 0x0004;
 
 /// A `SESSION_SETUP` request carrying `token` as its security buffer, past
-/// a fixed part of twenty-four bytes.
+/// a fixed part of twenty-four bytes, `security` the mode the client
+/// negotiated.
 ///
 /// # Errors
 /// Where `token` is longer than its length field says.
-pub fn session_setup_request(token: &[u8]) -> Result<Vec<u8>> {
+pub fn session_setup_request(token: &[u8], security: u8) -> Result<Vec<u8>> {
     let length: u16 = fitting(token.len(), "a security token over its two-byte length")?;
     let mut out = Vec::with_capacity(token.len().saturating_add(24));
-    out.u16_le(25).byte(0).byte(0).u32_le(0).u32_le(0);
+    out.u16_le(25).byte(0).byte(security).u32_le(0).u32_le(0);
     out.u16_le(HEADER_SIZE + 24).u16_le(length).u64_le(0);
     out.bytes(token);
     Ok(out)
 }
 
 /// A `SESSION_SETUP` response carrying `token` as its security buffer, past
-/// a fixed part of eight bytes.
+/// a fixed part of eight bytes, and the `flags` of the session.
 ///
 /// # Errors
 /// Where `token` is longer than its length field says.
-pub fn session_setup_response(token: &[u8]) -> Result<Vec<u8>> {
+pub fn session_setup_response(token: &[u8], flags: u16) -> Result<Vec<u8>> {
     let length: u16 = fitting(token.len(), "a security token over its two-byte length")?;
     let mut out = Vec::with_capacity(token.len().saturating_add(8));
     out.u16_le(9)
-        .u16_le(0)
+        .u16_le(flags)
         .u16_le(HEADER_SIZE + 8)
         .u16_le(length);
     out.bytes(token);
     Ok(out)
+}
+
+/// The flags of the session a `SESSION_SETUP` response sets up.
+///
+/// # Errors
+/// Where the response is cut short.
+pub fn session_flags(body: &[u8]) -> Result<u16> {
+    let mut fields = Cursor::new(body);
+    fields.skip(2)?;
+    Ok(fields.u16_le()?)
 }
 
 /// The security buffer a session setup carries.
@@ -188,13 +178,17 @@ pub fn tree_connect_response() -> Vec<u8> {
 /// # Errors
 /// Where `name` is longer than its length field says.
 pub fn create_request(name: &str, disposition: u32, options: u32) -> Result<Vec<u8>> {
-    // A receive opens for read and shares only reads. A concurrent
-    // producer must close its writer before the consumer can take it.
-    let reading = disposition == FILE_OPEN && options == 0;
-    let (access, sharing) = if reading {
-        (0x0012_0089, 1)
+    // What each act needs and no more, so a user granted only that has it.
+    let (access, sharing) = if options & FILE_DELETE_ON_CLOSE != 0 {
+        (TO_REMOVE, EVERYONE)
+    } else if options & FILE_DIRECTORY != 0 {
+        (TO_READ, EVERYONE)
+    } else if disposition == FILE_OPEN {
+        // A receive opens for read and shares only reads: a producer must
+        // close its writer before the consumer can take the file.
+        (TO_READ, READERS)
     } else {
-        (0x001F_01FF, 7)
+        (TO_WRITE, EVERYONE)
     };
     create(name, (access, sharing), (disposition, options))
 }
@@ -240,8 +234,7 @@ pub fn create_fields(body: &[u8]) -> Result<(String, u32, u32)> {
 pub fn create_response(id: FileId, stamp: Stamp) -> Vec<u8> {
     let mut out = Vec::with_capacity(80);
     out.u16_le(89).byte(0).byte(0).u32_le(1);
-    // Created, accessed, written and changed.
-    for time in [stamp.written; 4] {
+    for time in stamp.times() {
         out.u64_le(time);
     }
     out.u64_le(stamp.length)
@@ -259,13 +252,18 @@ pub fn created(body: &[u8]) -> Result<(FileId, Stamp)> {
     let mut fields = Cursor::new(body);
     // The fixed part and when it was created and read last.
     fields.skip(24)?;
-    let written = fields.u64_le()?;
-    // When its metadata changed, and what it is allocated.
-    fields.skip(16)?;
+    let (written, changed) = (fields.u64_le()?, Some(fields.u64_le()?));
+    // What it is allocated.
+    fields.skip(8)?;
     let length = fields.u64_le()?;
     // The attributes and the reserved word.
     fields.skip(8)?;
-    Ok((FileId::take(&mut fields)?, Stamp { length, written }))
+    let stamp = Stamp {
+        length,
+        written,
+        changed,
+    };
+    Ok((FileId::take(&mut fields)?, stamp))
 }
 
 /// A `WRITE` request putting `data` at `offset` of `id`.
@@ -398,29 +396,42 @@ pub fn close_response() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn negotiated_limits_never_exceed_one_credit() {
-        let mut reply = negotiate_response();
-        assert_eq!(limits(&reply).expect("limits"), (65536, 65536));
-        reply[32..36].copy_from_slice(&4096_u32.to_le_bytes());
-        reply[36..40].copy_from_slice(&1_048_576_u32.to_le_bytes());
-        assert_eq!(limits(&reply).expect("limits"), (4096, 65536));
-        assert!(limits(&reply[..39]).is_err());
-    }
-
     use std::assert_matches;
 
     use super::*;
+    use crate::wire::{CLOSE, CREATE, Message, READ, WRITE};
+
+    /// As MS-SMB2 lays each out, not only as this crate's own far end reads
+    /// it: one byte of
+    /// a variable part where a request carries none of it.
+    #[test]
+    fn a_request_is_laid_out_as_a_server_checks_it() {
+        let id = FileId::of(1);
+        for (command, body) in [
+            (
+                CREATE,
+                create_request("", FILE_OPEN, FILE_DIRECTORY).expect("root"),
+            ),
+            (READ, read_request(id, 0, 1)),
+            (WRITE, write_request(id, 0, b"").expect("empty")),
+        ] {
+            let said = u16::from_le_bytes([body[0], body[1]]);
+            let sent = Message::request(command, 1, body);
+            assert_eq!(sent.body.len(), usize::from(said), "{command:#06x}");
+        }
+        let close = Message::request(CLOSE, 1, close_request(id));
+        assert_eq!(close.body.len(), 24, "none due");
+    }
 
     #[test]
     fn a_session_setup_and_a_tree_connect_carry_their_out_of_line_fields() {
         let token = b"NTLMSSP\0token";
         assert_eq!(
-            session_token(&session_setup_request(token).expect("req")).expect("req"),
+            session_token(&session_setup_request(token, 3).expect("req")).expect("req"),
             token
         );
         assert_eq!(
-            session_token(&session_setup_response(token).expect("resp")).expect("resp"),
+            session_token(&session_setup_response(token, GUEST).expect("resp")).expect("resp"),
             token
         );
         let path = r"\\server\share";
@@ -442,13 +453,13 @@ mod tests {
         let stamp = Stamp {
             length: 7,
             written: 9,
+            changed: Some(11),
         };
         let opened = created(&create_response(id, stamp)).expect("created");
         assert_eq!(opened, (id, stamp));
-        let opened = open_to_remove("orders.edi").expect("request");
-        let (name, disp, options) = create_fields(&opened).expect("create");
-        assert_eq!((name.as_str(), disp, options), ("orders.edi", FILE_OPEN, 0));
-        assert_eq!(removal_id(&removal_request(id)).expect("removal"), Some(id));
+        let opened = open_to_rename("orders.edi").expect("request");
+        let (name, disp, _) = create_fields(&opened).expect("create");
+        assert_eq!((name.as_str(), disp), ("orders.edi", FILE_OPEN));
         let request = write_request(id, 8, b"\0\xff").expect("request");
         let (wid, off, data) = write_fields(&request).expect("write");
         assert_eq!((wid, off, data), (id, 8, &b"\0\xff"[..]));
@@ -500,7 +511,7 @@ mod tests {
         );
         assert_matches!(tree_connect_request(&long), Err(_));
         assert_matches!(
-            session_setup_request(long.as_bytes()),
+            session_setup_request(long.as_bytes(), 1),
             Ok(_),
             "40000 bytes fit"
         );

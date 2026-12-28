@@ -34,14 +34,7 @@ pub const SETTINGS: &Settings = &Settings {
                       identity names its own.",
             applies: Applies::Both,
         },
-        Setting {
-            name: "leave_files",
-            kind: Kind::Boolean,
-            presence: Presence::Optional,
-            meaning: "Whether a Receive Location leaves the files it accepted in place; \
-                      each is removed once its receive cycle accepted it when left out.",
-            applies: Applies::Receive,
-        },
+        transport::LEAVE_IN_PLACE,
         transport::file_name::PATTERN,
         transport::configured::timeout(
             Applies::Both,

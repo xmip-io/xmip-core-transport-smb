@@ -32,26 +32,11 @@ impl Session {
         Ok((open.written && may_arrive(&open.name)).then(|| self.arrived(&open.name)))
     }
 
-    /// `SET_INFO`: the open file to be removed as it is closed, or renamed.
-    pub(super) fn on_set_info(&mut self, request: &Message) -> Result<Option<Event>> {
-        let Some(id) = message::removal_id(&request.body)? else {
-            return self.on_rename(request);
-        };
-        let status = if let Some(open) = self.handles.get_mut(&id.0) {
-            open.delete_on_close = true;
-            wire::STATUS_SUCCESS
-        } else {
-            wire::STATUS_OBJECT_NAME_NOT_FOUND
-        };
-        self.answer(request, status, message::set_info_response())?;
-        Ok(None)
-    }
-
-    /// `SET_INFO`'s rename: the open file renamed to the name it gives,
+    /// `SET_INFO`, a rename: the open file renamed to the name it gives,
     /// refused onto a file lying there unless it replaces it; a sent file
     /// renamed into place arrives as its handle is closed, the send's last
     /// step.
-    fn on_rename(&mut self, request: &Message) -> Result<Option<Event>> {
+    pub(super) fn on_set_info(&mut self, request: &Message) -> Result<Option<Event>> {
         let (id, to, replace) = message::rename_fields(&request.body)?;
         let Some(from) = self.handles.get(&id.0).map(|open| open.name.clone()) else {
             self.answer(request, wire::STATUS_OBJECT_NAME_NOT_FOUND, Vec::new())?;
@@ -63,8 +48,7 @@ impl Session {
         }
         let bytes = self.files.remove(&from).unwrap_or_default();
         self.files.insert(to.clone(), bytes);
-        self.written.forget(&from);
-        self.written.touch(&to);
+        self.written.rename(&from, &to);
         let placed = is_unfinished(&from) && may_arrive(&to);
         if let Some(open) = self.handles.get_mut(&id.0) {
             open.name = to;
