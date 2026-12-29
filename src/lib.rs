@@ -197,8 +197,12 @@ impl SmbTransport {
 
     /// The share path a tree connect names.
     fn share_path(server: &str, share: &str) -> String {
-        let host = server.split(':').next().unwrap_or(server);
-        format!(r"\\{host}\{share}")
+        format!(r"\\{}\{share}", Self::host(server))
+    }
+
+    /// The name or address `server` is reached by, its port left out.
+    fn host(server: &str) -> &str {
+        server.split(':').next().unwrap_or(server)
     }
 
     /// Connect and connect the tree.
@@ -222,14 +226,17 @@ impl SmbTransport {
     /// each new session reads it, a kept one never again.
     fn connect_to(&self, server: &str, share: &str) -> Result<Client> {
         let path = Self::share_path(server, share);
-        Client::connect(server, &path, self.logon()?, self.timeout)
+        Client::connect(server, &path, self.logon(server)?, self.timeout)
     }
 
     /// Who a new session logs on as: the identity it is handed, in the
     /// security token ntlm's presenter says, its secret read now, for the
     /// user [`Self::named`] names; a guest, by the settings' names, where it
-    /// is handed none. SMB2 over TCP is a clear channel.
-    fn logon(&self) -> Result<Logon> {
+    /// is handed none. SMB2 over TCP is a clear channel, to the service
+    /// `cifs/` and the name `server` is reached by: a Windows server may be
+    /// set to take no logon made for another (its *Server SPN target name
+    /// validation level*).
+    fn logon(&self, server: &str) -> Result<Logon> {
         let Some(presenting) = self.presenting.as_ref() else {
             return Ok(Logon::Guest {
                 domain: self.domain.clone(),
@@ -243,7 +250,8 @@ impl SmbTransport {
             )));
         };
         let named = self.named(presented.value());
-        let presentation = presented.exchange_for(form, &named, &Channel::clear(), "smb")?;
+        let channel = Channel::clear().reaching(&format!("cifs/{}", Self::host(server)));
+        let presentation = presented.exchange_for(form, &named, &channel, "smb")?;
         Ok(Logon::Presented(presentation))
     }
 

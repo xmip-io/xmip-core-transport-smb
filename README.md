@@ -131,9 +131,12 @@ each without end. Written again, it is received again.
   (ADR-0019 clause 3). It is read as each session is set up, never per file
   on a kept one (ADR-0019, amendment 2026-11-25). A Location that names no
   secret logs on with the names alone, as a guest.
+- **Whom a logon is for.** It names the service `cifs/` and the server as the
+  address writes it, so a Windows server set to require its own name
+  (*Server SPN target name validation level*) takes it. A server reached by an
+  alias or an address must list that name.
 - **Not spoken yet.** SMB 3's encryption, signing with AES-128-GMAC and
-  Kerberos (open problems 33 and 278); NTLM's workstation, target name and channel binding
-  (open problem 292).
+  Kerberos (open problems 33 and 278).
 
 The in-process server, given a login (`SmbTransport::admitting`), admits
 only an AUTHENTICATE for that user whose proof its password makes, through

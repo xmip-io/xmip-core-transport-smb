@@ -87,10 +87,18 @@ impl Presenter for Ntlm {
         &self,
         identity: Identity<'_>,
         form: Form,
-        _channel: &Channel,
+        channel: &Channel,
     ) -> Result<Box<dyn Exchange>, AuthenticateError> {
         if !SmbTransport::OWN.contains(&form) {
             return Err(unpresented(&self.mechanism(), form));
+        }
+        // The tests' far ends are on loopback: what a server held to its own
+        // name reads in the response.
+        if channel.service() != Some("cifs/127.0.0.1") {
+            return Err(AuthenticateError::new(format!(
+                "a logon names the server it is for, and this one names {:?}",
+                channel.service()
+            )));
         }
         let password = identity.held(SecretKind::Password, "ntlm")?.to_string();
         let (domain, user) = identity
