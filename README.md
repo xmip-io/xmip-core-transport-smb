@@ -118,7 +118,7 @@ each without end. Written again, it is received again.
   names no secret logs on as a guest, and its session goes unsigned.
 - **What it presents.** An NTLM (NT LAN Manager) logon in the session
   setup (`Configured::FRAMES` and `Configured::OWN`, `Token`), presented by
-  [xmip-core-authenticate-ntlm](https://github.com/xmip-io/xmip-core-authenticate-ntlm)'s
+  [xmip-core-identity-ntlm](https://github.com/xmip-io/xmip-core-identity-ntlm)'s
   presenter, which the service links with this transport: its NEGOTIATE
   and, answering the server's CHALLENGE, its NTLMv2 AUTHENTICATE with the
   MIC (message integrity code) where the server says its time, at the

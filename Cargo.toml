@@ -54,7 +54,7 @@ transport = { workspace = true, features = ["test-support"] }
 # The presenting traits the logon tests' stand-in for ntlm's presenter
 # implements (`src/fixture.rs`): the capability's, never a mechanism's
 # module, which a technology's tests do not link (ADR-0068).
-authenticate = { workspace = true }
+identity = { workspace = true }
 
 [lints]
 workspace = true

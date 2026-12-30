@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-use authenticate::AuthenticateError;
-use authenticate::present::{Identity, Presenter, unpresented};
+use identity::authenticate::AuthenticateError;
+use identity::authenticate::present::{Identity, Presenter, unpresented};
 use ntlm::flags::{NEGOTIATE_NTLM, NEGOTIATE_UNICODE};
 use ntlm::response::{exported_key, nt_hash, nt_response, response_key};
 use ntlm::{Authenticate, Challenge, ClientChallenge, Negotiate};
