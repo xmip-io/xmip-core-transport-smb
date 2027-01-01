@@ -77,6 +77,7 @@ impl Connection {
     ) -> Arrived {
         self.arrival(origin, taken.claimed, None, acknowledgement)
             .named(taken.dropped)
+            .written_at(taken.modified)
     }
 
     /// The file `name`, taken as it lies as `stamp`, as an arrival from
@@ -90,6 +91,7 @@ impl Connection {
         stamp: Stamp,
         acknowledgement: Acknowledgement,
     ) -> Arrived {
+        let modified = stamp.modified();
         let changed = stamp.changed.unwrap_or(stamp.written);
         let [written, length, changed] =
             [stamp.written, stamp.length, changed].map(|said| said.to_string());
@@ -102,6 +104,7 @@ impl Connection {
         .with_record(&["smb", origin, &written, &length, &changed])
         .left_in_place()
         .named(name)
+        .written_at(modified)
     }
 
     fn arrival(

@@ -45,6 +45,10 @@ const fn not_had(status: u32) -> bool {
 impl ClaimSite for Connection {
     type Stamp = Stamp;
 
+    fn modified(&self, stamp: &Stamp) -> Option<i128> {
+        stamp.modified()
+    }
+
     fn listed(&self) -> Result<Vec<Listed<Stamp>>> {
         let listed = self.with(|client| client.list("*"))?;
         Ok((listed.into_iter())

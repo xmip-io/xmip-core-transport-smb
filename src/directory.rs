@@ -42,6 +42,13 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    /// When it was last written, in nanoseconds since the Unix epoch; nothing
+    /// where the server says nought, which is no time (MS-FSCC section 2.4.7).
+    #[must_use]
+    pub fn modified(&self) -> Option<i128> {
+        (self.written != 0).then(|| filetime::to_unix_nanos(i128::from(self.written)))
+    }
+
     /// The times an answer carries of it: created, accessed, written and
     /// changed.
     #[must_use]
@@ -314,6 +321,18 @@ mod tests {
 
     /// An entry whose name runs past the buffer is refused; one the entry
     /// before points past ends the listing, as it did before 2026-12-09.
+    #[test]
+    fn when_a_file_was_written_is_said_from_the_epoch_and_nought_is_no_time() {
+        let written = |written| Stamp {
+            written,
+            ..Stamp::default()
+        };
+        assert_eq!(written(0).modified(), None);
+        // 1970-01-01 as a FILETIME (MS-DTYP section 2.3.3), and a tenth of a
+        // microsecond after it.
+        assert_eq!(written(116_444_736_000_000_001).modified(), Some(100));
+    }
+
     #[test]
     fn an_entry_past_the_buffer_is_refused_and_a_next_past_it_ends_the_listing() {
         let stamp = Stamp {
